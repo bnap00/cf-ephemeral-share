@@ -48,6 +48,32 @@ modified JavaScript. Self-host the Worker and review changes before deploying
 them. The command-line client in `tools/ef.mjs` is available when you do not
 want to use code served by the site.
 
+## Request files by link
+
+With the optional `REQUESTS` Durable Object binding enabled, unlock the
+uploader and open **Requests**. Select a receiving key and set the deadline,
+file count, and size allowance. Copy the invitation and send it privately.
+The default allowance is five files and 500 MiB of ciphertext over 24 hours.
+
+Anyone with the invitation can upload within its limits without an account or
+the owner's upload token. The browser sends the invitation's upload credential
+to the Worker for authorization. The receiving private key and the keys that
+decrypt files stay in the browser. Use separate invitations when you want to
+distinguish senders or limit each person's access.
+
+Open **Requests** in the browser where you created the invitation to see
+deliveries. The request list is saved in that browser and each file can be
+opened wherever the matching receiving private key is available. Clearing the
+site's data can remove both. Closing an invitation stops future uploads.
+Completed files remain until their individual expiry unless you delete them.
+
+To enable the feature, uncomment the `REQUESTS` binding and the `FileRequest`
+SQLite migration in `wrangler.toml`. On an existing Worker, keep all deployed
+migration tags and append a new, unused tag if the class is new. A Worker that
+already migrated `FileRequest` should keep its original tag. Set
+`REQUESTS_ENABLED = "false"` to disable the request routes. Existing file
+links remain available until they expire.
+
 ## Deploy to Cloudflare
 
 The button above creates a copy of this repository in your GitHub or GitLab

@@ -85,7 +85,8 @@ MAX_SIZE_MB = "5120"
 # browser-held receiving key without holding UPLOAD_TOKEN. Each request gets a
 # SQLite-backed Durable Object that enforces file count, total size, concurrent
 # uploads, and deadlines atomically. Ordinary shares continue to work when this
-# binding is absent.
+# binding is absent. Keep previously deployed migrations and use a new tag
+# for a newly added class. The tag below assumes DownloadCounter used v1.
 # [[durable_objects.bindings]]
 # name = "REQUESTS"
 # class_name = "FileRequest"
