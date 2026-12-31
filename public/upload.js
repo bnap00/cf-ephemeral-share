@@ -140,7 +140,10 @@ export async function uploadFile(file, opts = {}) {
     recipient = null, requestAuth = null,
   } = opts;
   const box = await beginEncrypt(file, password, salt ? { salt } : {});
-  const isRequest = Boolean(requestAuth?.requestId && requestAuth?.secret);
+  const isRequest = requestAuth != null;
+  if (isRequest && (!requestAuth.requestId || !requestAuth.secret)) {
+    throw new Error('incomplete request upload credentials');
+  }
   const baseHeaders = isRequest
     ? { 'x-request-secret': requestAuth.secret }
     : bearer(token);

@@ -1545,7 +1545,7 @@ async function keysView() {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'ghost';
-        button.textContent = 'copy';
+        button.textContent = 'Copy';
         button.addEventListener('click', () => copy(input, button));
         box.append(input, button);
         wrap.append(cap, box);
@@ -1789,15 +1789,14 @@ async function requestsView(configReady) {
       meta.className = 'request-meta';
       titleWrap.append(title, meta);
 
+      const headActions = document.createElement('div');
+      headActions.className = 'request-head-actions';
       const badge = document.createElement('span');
       badge.className = 'badge badge-closed';
       badge.textContent = 'Checking';
-      head.append(titleWrap, badge);
+      headActions.append(badge);
+      head.append(titleWrap, headActions);
       block.append(head);
-
-      const actions = document.createElement('div');
-      actions.className = 'actions';
-      block.append(actions);
 
       container.append(block);
 
@@ -1823,7 +1822,7 @@ async function requestsView(configReady) {
           writeSavedRequests(readSavedRequests().filter((r) => r.id !== item.id));
           renderRequests();
         });
-        actions.append(removeBtn);
+        headActions.append(removeBtn);
         continue;
       }
 
@@ -1850,7 +1849,7 @@ async function requestsView(configReady) {
       bar.className = 'bar';
       bar.style.width = `${pct}%`;
       track.append(bar);
-      block.insertBefore(track, actions);
+      block.append(track);
       track.style.marginTop = '0.7rem';
 
       if (live.status === 'open') {
@@ -1883,7 +1882,7 @@ async function requestsView(configReady) {
             closeBtn.disabled = false;
           }
         });
-        actions.append(closeBtn);
+        headActions.append(closeBtn);
       } else {
         const forgetBtn = document.createElement('button');
         forgetBtn.type = 'button';
@@ -1893,7 +1892,7 @@ async function requestsView(configReady) {
           writeSavedRequests(readSavedRequests().filter((r) => r.id !== item.id));
           renderRequests();
         });
-        actions.append(forgetBtn);
+        headActions.append(forgetBtn);
       }
 
       if (Array.isArray(live.receipts) && live.receipts.length) {
@@ -2278,7 +2277,7 @@ async function requestGuestView(requestId) {
             onBeforeComplete: () => { $('#guest-cancel').disabled = true; },
           });
           $('#guest-cancel').disabled = false;
-          receipts.unshift({ ok: true, name: file.name, size: receipt.size, expires: receipt.expires, file });
+          receipts.unshift({ ok: true, name: file.name, size: receipt.size, expires: receipt.expires, file: null });
           sentCount += 1;
         } catch (err) {
           $('#guest-cancel').disabled = false;

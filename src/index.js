@@ -1295,10 +1295,10 @@ async function revoke(request, env, ctx, id) {
 /* ---------------------------------------------------------- file requests */
 
 async function callDO(env, requestId, pathname, payload = null) {
-  const res = await requestStub(env, requestId).fetch(`https://request${pathname}`, {
+  const res = await requestStub(env, requestId).fetch(new Request(`https://request${pathname}`, {
     method: payload ? 'POST' : 'GET',
     ...(payload ? { body: JSON.stringify(payload), headers: { 'content-type': 'application/json' } } : {}),
-  });
+  }));
   const data = await res.json().catch(() => ({}));
   return { status: res.status, ok: res.ok, data };
 }
