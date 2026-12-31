@@ -38,7 +38,7 @@
  * Complete is deliberately not cancellable: aborting it mid-flight can leave
  * the share created server-side with its delete token never received.
  */
-import { CHUNK, beginEncrypt, sealLinkKey } from './crypto.js';
+import { CHUNK, beginEncrypt, sealLinkKey, randomBytes, b64urlEncode } from './crypto.js';
 
 export const PARALLEL = 3;  // part uploads in flight
 export const ATTEMPTS = 9;  // per request; ~45-90 s of backoff, enough to outlast a 60 s rate-limit window
@@ -153,16 +153,23 @@ export async function uploadFile(file, opts = {}) {
   const initUrl = isRequest
     ? `${baseUrl}/api/requests/${requestAuth.requestId}/init`
     : `${baseUrl}/api/upload/init`;
-  const initBody = isRequest
-    ? { size: box.cipherSize, chunkSize: CHUNK, ...(requestAuth.kid ? { kid: requestAuth.kid } : {}) }
-    : { size: box.cipherSize, chunkSize: CHUNK, ttl: typeof ttl === 'function' ? ttl() : ttl, limit };
+  const sealedKey = isRequest ? await sealLinkKey(box.linkKey, recipient) : null;
+  const requestInit = isRequest ? {
+    size: box.cipherSize,
+    chunkSize: CHUNK,
+    kid: requestAuth.kid,
+    initKey: b64urlEncode(randomBytes(16)),
+    session: b64urlEncode(randomBytes(32)),
+  } : null;
 
   const init = await withRetry(() => request(initUrl, {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify(initBody),
+    body: JSON.stringify(requestInit ?? { size: box.cipherSize, chunkSize: CHUNK, ttl: typeof ttl === 'function' ? ttl() : ttl, limit }),
     signal,
   }), { signal });
+
+  if (init.alreadyCommitted) return { receipt: init.receipt };
 
   const sessionHeaders = isRequest
     ? { ...baseHeaders, 'x-request-session': init.session }
@@ -228,7 +235,6 @@ export async function uploadFile(file, opts = {}) {
 
   onBeforeComplete?.();
   if (isRequest) {
-    const sealed = await sealLinkKey(box.linkKey, recipient);
     const done = await withRetry(() => request(`${baseUrl}/api/requests/${requestAuth.requestId}/complete`, {
       method: 'POST',
       headers: sessionJsonHeaders,
@@ -237,10 +243,10 @@ export async function uploadFile(file, opts = {}) {
         uploadId: init.uploadId,
         parts,
         header: box.header,
-        sealed,
+        sealed: sealedKey,
         ...(auth && typeof box.auth === 'string' ? { auth: box.auth } : {}),
       }),
-    }), { attempts: 3, when: (err) => err instanceof ApiError && err.status === 0 });
+    }), { attempts: 3 });
     return { receipt: done.receipt };
   }
 

@@ -62,6 +62,10 @@ const REQ_DEFAULT_FILES = 5;
 const REQ_DEFAULT_TOTAL_BYTES = 500 * 1024 * 1024;
 const REQ_MAX_CONCURRENT = 6;
 const REQ_SESSION_IDLE = 30 * 60e3;
+const REQ_FINALIZE_LEASE = 2 * 60e3;
+const REQ_RETRY_DELAY = 60e3;
+const REQ_INIT_KEY = /^[A-Za-z0-9_-]{16,43}$/;
+const REQ_MAX_CLEANUP_BATCH = 50;
 
 const SECURITY_HEADERS = {
   'x-content-type-options': 'nosniff',
@@ -177,8 +181,10 @@ function brandAssetPath(value) {
   const path = value.trim();
   try {
     const url = new URL(path, 'https://brand.invalid');
-    if (!path.startsWith('/') || path.startsWith('//') || url.origin !== 'https://brand.invalid' || url.hash) return '';
-    return `${url.pathname}${url.search}`;
+    const normalized = `${url.pathname}${url.search}`;
+    if (!path.startsWith('/') || path.startsWith('//') || !normalized.startsWith('/') || normalized.startsWith('//')
+      || url.origin !== 'https://brand.invalid' || url.hash) return '';
+    return normalized;
   } catch {
     return '';
   }
@@ -518,6 +524,14 @@ function checkPartList(bodyParts, lastPart) {
   return parts;
 }
 
+function expectedPartLength(size, chunk, partNumber) {
+  const cipherChunk = chunk + GCM_TAG;
+  const lastPart = Math.ceil(size / cipherChunk);
+  if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > lastPart) return null;
+  if (partNumber < lastPart) return cipherChunk;
+  return size - (lastPart - 1) * cipherChunk;
+}
+
 async function revokeById(env, ctx, id, limit = 0) {
   await env.META.delete(`f:${id}`);
   await env.BUCKET.delete(id);
@@ -532,12 +546,21 @@ async function revokeById(env, ctx, id, limit = 0) {
 /**
  * Strongly consistent coordinator for one file request link. Keeps the guest
  * secret digest, pinned receiving key ID, limits, active reservations,
- * receipts and pending cleanup inside transactional storage.
+ * immutable commit records, receipts and pending cleanup inside transactional
+ * storage.
  */
 export class FileRequest {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+  }
+
+  hasPendingWork(sessions, receipts, cleanup) {
+    if (cleanup.length > 0) return true;
+    for (const r of Object.values(receipts)) {
+      if (r.deleteState === 'deleting' || (r.pendingRecord && r.deleteState !== 'deleted')) return true;
+    }
+    return false;
   }
 
   async scheduleNextAlarm() {
@@ -546,26 +569,75 @@ export class FileRequest {
     const now = Date.now();
     const sessions = (await this.state.storage.get('sessions')) || {};
     const receipts = (await this.state.storage.get('receipts')) || {};
+    const cleanup = (await this.state.storage.get('cleanup')) || [];
     const candidates = [];
 
     for (const s of Object.values(sessions)) {
-      if (s.state === 'open') candidates.push(s.updated + REQ_SESSION_IDLE);
-      if (s.state === 'open' || s.state === 'finalizing') candidates.push(s.fileExpires);
+      if (s.state === 'open') {
+        const idleAt = s.updated + REQ_SESSION_IDLE;
+        candidates.push(idleAt > now ? idleAt : now + REQ_RETRY_DELAY);
+      } else if (s.state === 'finalizing') {
+        const leaseAt = Number.isFinite(s.leaseUntil) ? s.leaseUntil : s.updated + REQ_FINALIZE_LEASE;
+        candidates.push(leaseAt > now ? leaseAt : now + REQ_RETRY_DELAY);
+      }
     }
-    if (meta.status === 'open') candidates.push(meta.expires);
+    if (meta.status === 'open') {
+      candidates.push(meta.expires > now ? meta.expires : now + REQ_RETRY_DELAY);
+    }
+    if (this.hasPendingWork(sessions, receipts, cleanup)) {
+      candidates.push(now + REQ_RETRY_DELAY);
+    }
     const maxReceiptExp = Object.values(receipts)
-      .filter((r) => !r.deleted)
+      .filter((r) => r.deleteState !== 'deleted')
       .reduce((max, r) => Math.max(max, r.expires), meta.expires);
-    candidates.push(maxReceiptExp + COUNTER_MARGIN);
+    const purgeAt = maxReceiptExp + COUNTER_MARGIN;
+    if (purgeAt > now) candidates.push(purgeAt);
 
+    if (!candidates.length) {
+      await this.state.storage.deleteAlarm?.();
+      return;
+    }
     const next = Math.min(...candidates.filter((t) => Number.isFinite(t)));
     if (Number.isFinite(next)) await this.state.storage.setAlarm(Math.max(next, now + 5000));
   }
 
   async abortMultipartBestEffort(fileId, uploadId) {
-    if (!this.env?.BUCKET || !fileId || !uploadId) return;
-    await this.env.BUCKET.resumeMultipartUpload(fileId, uploadId).abort().catch(() => {});
-    await this.env.META?.delete(`u:${fileId}`).catch(() => {});
+    if (!this.env?.BUCKET || !fileId) return true;
+    try {
+      if (uploadId) await this.env.BUCKET.resumeMultipartUpload(fileId, uploadId).abort().catch((err) => {
+        if (!/no such upload|not found|404/i.test(String(err?.message || err))) throw err;
+      });
+      await this.env.META?.delete(`u:${fileId}`).catch(() => {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async removeObjectBestEffort(fileId, limit = 0) {
+    if (!this.env?.BUCKET || !this.env?.META || !fileId) return false;
+    try {
+      await this.env.META.delete(`f:${fileId}`);
+      await this.env.BUCKET.delete(fileId);
+      if (this.env.COUNTER && limit > 0) {
+        await counterStub(this.env, fileId).fetch('https://counter/clear', { method: 'POST' }).catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async drainCleanup(items) {
+    if (!items.length) return [];
+    const remaining = [];
+    for (const item of items.slice(0, REQ_MAX_CLEANUP_BATCH)) {
+      let ok = false;
+      if (item.kind === 'object') ok = await this.removeObjectBestEffort(item.fileId, item.limit || 0);
+      else ok = await this.abortMultipartBestEffort(item.fileId, item.uploadId);
+      if (!ok) remaining.push(item);
+    }
+    return remaining.concat(items.slice(REQ_MAX_CLEANUP_BATCH));
   }
 
   usageOf(sessions, receipts, now) {
@@ -579,9 +651,16 @@ export class FileRequest {
       usedBytes += r.size;
     }
     for (const s of Object.values(sessions)) {
-      if (s.state === 'open' || s.state === 'finalizing') {
-        const stale = s.state === 'open' && (now - s.updated >= REQ_SESSION_IDLE || s.fileExpires <= now);
+      if (s.state === 'open') {
+        const stale = now - s.updated >= REQ_SESSION_IDLE || s.fileExpires <= now;
         if (!stale) {
+          reservedFiles += 1;
+          reservedBytes += s.size;
+          activeSessions += 1;
+        }
+      } else if (s.state === 'finalizing') {
+        const expiredLease = now >= (s.leaseUntil || (s.updated + REQ_FINALIZE_LEASE)) || s.fileExpires <= now;
+        if (!expiredLease) {
           reservedFiles += 1;
           reservedBytes += s.size;
           activeSessions += 1;
@@ -591,16 +670,34 @@ export class FileRequest {
     return { usedFiles, usedBytes, reservedFiles, reservedBytes, activeSessions };
   }
 
-  async pruneStale(sessions, now) {
-    const aborted = [];
-    for (const s of Object.values(sessions)) {
-      if (s.state === 'open' && (now - s.updated >= REQ_SESSION_IDLE || s.fileExpires <= now)) {
-        s.state = 'aborted';
-        s.updated = now;
-        aborted.push({ fileId: s.fileId, uploadId: s.uploadId });
+  pruneState(meta, sessions, cleanup, now) {
+    let changed = false;
+    if (meta.status === 'open' && meta.expires <= now) {
+      meta.status = 'expired';
+      meta.expiredAt = meta.expiredAt || now;
+      changed = true;
+    }
+    const newlyQueued = [];
+    for (const [key, s] of Object.entries(sessions)) {
+      const openStale = s.state === 'open' && (meta.status !== 'open' || now - s.updated >= REQ_SESSION_IDLE || s.fileExpires <= now);
+      const finalizeExpired = s.state === 'finalizing' && (now >= (s.leaseUntil || (s.updated + REQ_FINALIZE_LEASE)) || s.fileExpires <= now);
+      if (openStale) {
+        newlyQueued.push({ kind: 'multipart', fileId: s.fileId, uploadId: s.uploadId });
+        delete sessions[key];
+        changed = true;
+      } else if (finalizeExpired) {
+        // R2 object may already exist if completion ran before dying; clean both.
+        newlyQueued.push({ kind: 'multipart', fileId: s.fileId, uploadId: s.uploadId });
+        newlyQueued.push({ kind: 'object', fileId: s.fileId, limit: meta.downloadLimit || 0 });
+        delete sessions[key];
+        changed = true;
+      } else if (s.state === 'aborted') {
+        delete sessions[key];
+        changed = true;
       }
     }
-    return aborted;
+    if (newlyQueued.length) cleanup.push(...newlyQueued);
+    return { changed, newlyQueued };
   }
 
   async checkSecret(meta, secretHash) {
@@ -618,7 +715,7 @@ export class FileRequest {
       headers: { 'content-type': 'application/json; charset=utf-8' },
     });
 
-    let cleanup = [];
+    let immediateCleanup = [];
     let response;
 
     await this.state.blockConcurrencyWhile(async () => {
@@ -627,6 +724,7 @@ export class FileRequest {
       let meta = await storage.get('meta');
       const sessions = (await storage.get('sessions')) || {};
       const receipts = (await storage.get('receipts')) || {};
+      const cleanup = (await storage.get('cleanup')) || [];
 
       if (pathname === '/create') {
         if (meta) { response = out({ error: 'request already exists' }, 409); return; }
@@ -647,25 +745,32 @@ export class FileRequest {
         await storage.put('meta', meta);
         await storage.put('sessions', {});
         await storage.put('receipts', {});
+        await storage.put('cleanup', []);
         response = out({ meta });
         return;
       }
 
       if (!meta) { response = out({ error: 'request not found or expired' }, 404); return; }
 
+      const pruned = this.pruneState(meta, sessions, cleanup, now);
+      if (pruned.changed) {
+        await storage.put('meta', meta);
+        await storage.put('sessions', sessions);
+        await storage.put('cleanup', cleanup);
+        immediateCleanup = pruned.newlyQueued;
+      }
+
       if (pathname === '/owner') {
-        cleanup = await this.pruneStale(sessions, now);
-        if (cleanup.length) await storage.put('sessions', sessions);
         const usage = this.usageOf(sessions, receipts, now);
-        const effectiveStatus = meta.status === 'closed' ? 'closed' : meta.expires <= now ? 'expired' : 'open';
         const list = Object.values(receipts)
-          .filter((r) => !r.deleted && r.expires > now)
-          .sort((a, b) => b.created - a.created);
+          .filter((r) => r.deleteState !== 'deleted' && r.expires > now)
+          .sort((a, b) => b.created - a.created)
+          .map(({ pendingRecord, ...pub }) => pub);
         response = out({
           id: meta.id,
           label: meta.label,
           kid: meta.kid,
-          status: effectiveStatus,
+          status: meta.status,
           created: meta.created,
           expires: meta.expires,
           fileTtl: meta.fileTtl,
@@ -686,25 +791,41 @@ export class FileRequest {
       if (pathname === '/close') {
         meta.status = 'closed';
         meta.closedAt = meta.closedAt || now;
-        for (const s of Object.values(sessions)) {
+        for (const [key, s] of Object.entries(sessions)) {
           if (s.state === 'open') {
-            s.state = 'aborted';
-            s.updated = now;
-            cleanup.push({ fileId: s.fileId, uploadId: s.uploadId });
+            const item = { kind: 'multipart', fileId: s.fileId, uploadId: s.uploadId };
+            cleanup.push(item);
+            immediateCleanup.push(item);
+            delete sessions[key];
           }
         }
         await storage.put('meta', meta);
         await storage.put('sessions', sessions);
-        response = out({ ok: true, status: 'closed', aborted: cleanup });
+        await storage.put('cleanup', cleanup);
+        response = out({ ok: true, status: 'closed', aborted: immediateCleanup.length });
         return;
       }
 
-      if (pathname === '/delete-file') {
+      if (pathname === '/begin-delete') {
         const receipt = receipts[body?.fileId];
-        if (!receipt || receipt.deleted) { response = out({ error: 'file not found in this request' }, 404); return; }
-        receipt.deleted = true;
+        if (!receipt || receipt.deleteState === 'deleted') {
+          response = out({ error: 'file not found in this request' }, 404);
+          return;
+        }
+        receipt.deleteState = 'deleting';
         await storage.put('receipts', receipts);
-        response = out({ ok: true, fileId: receipt.fileId, limit: meta.downloadLimit });
+        response = out({ ok: true, fileId: receipt.fileId, limit: meta.downloadLimit || 0 });
+        return;
+      }
+
+      if (pathname === '/finish-delete') {
+        const receipt = receipts[body?.fileId];
+        if (!receipt) { response = out({ error: 'file not found' }, 404); return; }
+        receipt.deleteState = 'deleted';
+        receipt.deleted = true;
+        delete receipt.pendingRecord;
+        await storage.put('receipts', receipts);
+        response = out({ ok: true });
         return;
       }
 
@@ -715,16 +836,12 @@ export class FileRequest {
       }
 
       if (pathname === '/info') {
-        cleanup = await this.pruneStale(sessions, now);
-        if (cleanup.length) await storage.put('sessions', sessions);
         const usage = this.usageOf(sessions, receipts, now);
-        const status = meta.status === 'closed'
-          ? 'closed'
-          : meta.expires <= now
-            ? 'expired'
-            : usage.usedFiles >= meta.maxFiles || usage.usedBytes >= meta.maxTotalBytes
-              ? 'full'
-              : 'open';
+        const status = meta.status !== 'open'
+          ? meta.status
+          : usage.usedFiles >= meta.maxFiles || usage.usedBytes >= meta.maxTotalBytes
+            ? 'full'
+            : 'open';
         response = out({
           id: meta.id,
           label: meta.label,
@@ -746,20 +863,38 @@ export class FileRequest {
       }
 
       if (pathname === '/reserve') {
-        cleanup = await this.pruneStale(sessions, now);
-        if (meta.status !== 'open') {
-          if (cleanup.length) await storage.put('sessions', sessions);
-          response = out({ error: 'this file request has been closed' }, 410); return;
+        // Idempotent init retry support: if the client retries after a lost /init
+        // response with the same initKey and matching sessionHash, return the
+        // existing session instead of consuming another slot.
+        if (body.initKey && REQ_INIT_KEY.test(body.initKey)) {
+          const existing = Object.values(sessions).find((s) => s.initKey === body.initKey);
+          if (existing) {
+            if (existing.size !== body.size || existing.chunk !== body.chunk
+              || !(await this.checkSecret({ secretHash: existing.sessionHash }, body.sessionHash))) {
+              response = out({ error: 'idempotency key conflict' }, 409); return;
+            }
+            if (existing.state === 'committed' && existing.receipt) {
+              response = out({ ok: true, idempotent: true, fileId: existing.fileId, uploadId: existing.uploadId, fileExpires: existing.fileExpires, alreadyCommitted: true, receipt: existing.receipt });
+              return;
+            }
+            if (existing.state === 'open' && !existing.uploadId) {
+              response = out({ error: 'upload is being initialized' }, 429); return;
+            }
+            if (existing.state === 'open' && existing.uploadId) {
+              response = out({ ok: true, idempotent: true, fileId: existing.fileId, uploadId: existing.uploadId, fileExpires: existing.fileExpires });
+              return;
+            }
+          }
         }
-        if (meta.expires <= now) {
-          if (cleanup.length) await storage.put('sessions', sessions);
-          response = out({ error: 'this file request has expired' }, 410); return;
+
+        if (meta.status !== 'open') {
+          response = out({ error: meta.status === 'closed' ? 'this file request has been closed' : 'this file request has expired' }, 410); return;
         }
         if (body.kid && body.kid !== meta.kid) {
           response = out({ error: 'receiving key does not match this request' }, 400); return;
         }
         const usage = this.usageOf(sessions, receipts, now);
-        if (usage.activeSessions >= REQ_MAX_CONCURRENT) {
+        if (cleanup.length >= REQ_MAX_CLEANUP_BATCH || usage.activeSessions >= REQ_MAX_CONCURRENT) {
           response = out({ error: 'too many uploads in progress for this request; wait a moment and retry' }, 429); return;
         }
         if (usage.usedFiles + usage.reservedFiles + 1 > meta.maxFiles) {
@@ -775,6 +910,7 @@ export class FileRequest {
         const session = {
           fileId: body.fileId,
           uploadId: null,
+          initKey: body.initKey && REQ_INIT_KEY.test(body.initKey) ? body.initKey : null,
           sessionHash: body.sessionHash,
           size: body.size,
           chunk: body.chunk,
@@ -799,6 +935,21 @@ export class FileRequest {
         return;
       }
 
+      if (pathname === '/release-reserve') {
+        const s = sessions[body?.fileId];
+        if (s && s.state === 'open' && !s.uploadId
+          && (await this.checkSecret({ secretHash: s.sessionHash }, body?.sessionHash))) {
+          delete sessions[body.fileId];
+          await storage.put('sessions', sessions);
+        }
+        response = out({ ok: true });
+        return;
+      }
+
+      if (pathname === '/check-part' && meta.status !== 'open') {
+        response = out({ error: 'this file request is no longer accepting uploads' }, 410); return;
+      }
+
       // Session-scoped guest operations below.
       const session = sessions[body?.fileId];
       if (!session || session.uploadId !== body?.uploadId
@@ -808,9 +959,6 @@ export class FileRequest {
       }
 
       if (pathname === '/check-part') {
-        if (meta.status !== 'open' || meta.expires <= now) {
-          response = out({ error: 'this file request is no longer accepting uploads' }, 410); return;
-        }
         if (session.state !== 'open' || session.fileExpires <= now) {
           response = out({ error: 'this upload session is no longer active' }, 410); return;
         }
@@ -822,15 +970,36 @@ export class FileRequest {
 
       if (pathname === '/begin-finalize') {
         if (session.state === 'committed' && session.receipt) {
-          response = out({ alreadyCommitted: true, receipt: session.receipt }); return;
+          if (body.completionHash && session.completionHash && body.completionHash !== session.completionHash) {
+            response = out({ error: 'upload already finalized with different parameters' }, 409); return;
+          }
+          const rec = receipts[session.fileId];
+          response = out({
+            alreadyCommitted: true,
+            receipt: session.receipt,
+            published: Boolean(rec?.published),
+            pendingPublication: Boolean(rec?.pendingRecord),
+          });
+          return;
         }
-        if (meta.status !== 'open' || meta.expires <= now) {
+        if (meta.status !== 'open') {
           response = out({ error: 'this file request is no longer accepting uploads' }, 410); return;
         }
         if (session.state === 'aborted' || session.fileExpires <= now) {
           response = out({ error: 'this upload session has expired or was cancelled' }, 410); return;
         }
+        // Exclusive finalization lock: reject concurrent duplicate finalizers.
+        if (session.state === 'finalizing') {
+          if (now < (session.leaseUntil || 0)) {
+            response = out({ error: 'finalization already in progress; retry shortly' }, 409); return;
+          }
+          if (body.completionHash && session.completionHash && body.completionHash !== session.completionHash) {
+            response = out({ error: 'finalization payload does not match previous attempt' }, 409); return;
+          }
+        }
         session.state = 'finalizing';
+        session.completionHash = body.completionHash || session.completionHash || null;
+        session.leaseUntil = now + REQ_FINALIZE_LEASE;
         session.updated = now;
         await storage.put('sessions', sessions);
         response = out({
@@ -846,6 +1015,8 @@ export class FileRequest {
       if (pathname === '/revert-finalize') {
         if (session.state === 'finalizing') {
           session.state = 'open';
+          delete session.leaseUntil;
+          delete session.completionHash;
           session.updated = now;
           await storage.put('sessions', sessions);
         }
@@ -855,14 +1026,31 @@ export class FileRequest {
 
       if (pathname === '/commit') {
         if (session.state === 'committed' && session.receipt) {
-          response = out({ ok: true, receipt: session.receipt, alreadyCommitted: true }); return;
+          if (body.completionHash && session.completionHash && body.completionHash !== session.completionHash) {
+            response = out({ error: 'upload already committed with different parameters' }, 409); return;
+          }
+          const rec = receipts[session.fileId];
+          response = out({
+            ok: true,
+            receipt: session.receipt,
+            alreadyCommitted: true,
+            published: Boolean(rec?.published),
+            pendingPublication: Boolean(rec?.pendingRecord),
+          });
+          return;
         }
-        if (meta.status !== 'open' || meta.expires <= now || session.state !== 'finalizing' || session.fileExpires <= now) {
-          session.state = 'aborted';
-          session.updated = now;
+        if (meta.status !== 'open' || session.state !== 'finalizing' || session.fileExpires <= now) {
+          const item = { kind: 'object', fileId: session.fileId, limit: meta.downloadLimit || 0 };
+          cleanup.push(item);
+          immediateCleanup.push(item);
+          delete sessions[session.fileId];
           await storage.put('sessions', sessions);
+          await storage.put('cleanup', cleanup);
           response = out({ error: 'this file request closed before completion finished', discard: true }, 410);
           return;
+        }
+        if (body.completionHash && session.completionHash && body.completionHash !== session.completionHash) {
+          response = out({ error: 'completion payload mismatch' }, 409); return;
         }
         const receipt = {
           fileId: session.fileId,
@@ -872,11 +1060,15 @@ export class FileRequest {
           sealed: body.sealed,
           auth: Boolean(body.auth),
           protected: false,
+          published: false,
+          deleteState: 'live',
           deleted: false,
+          pendingRecord: body.record,
         };
         receipts[session.fileId] = receipt;
         session.state = 'committed';
         session.receipt = { id: receipt.fileId, size: receipt.size, created: receipt.created, expires: receipt.expires };
+        delete session.leaseUntil;
         session.updated = now;
         await storage.put('receipts', receipts);
         await storage.put('sessions', sessions);
@@ -884,11 +1076,20 @@ export class FileRequest {
         return;
       }
 
+      if (pathname === '/publish') {
+        const published = await this.publishReceipt(storage, receipts, session.fileId, now);
+        response = published ? out({ ok: true }) : out({ error: 'could not publish delivery' }, 503);
+        return;
+      }
+
       if (pathname === '/abort') {
-        if (session.state === 'open' || session.state === 'finalizing') {
-          session.state = 'aborted';
-          session.updated = now;
+        if (session.state === 'open') {
+          const item = { kind: 'multipart', fileId: session.fileId, uploadId: session.uploadId };
+          cleanup.push(item);
+          immediateCleanup.push(item);
+          delete sessions[session.fileId];
           await storage.put('sessions', sessions);
+          await storage.put('cleanup', cleanup);
         }
         response = out({ ok: true });
         return;
@@ -897,31 +1098,121 @@ export class FileRequest {
       response = out({ error: 'not found' }, 404);
     });
 
-    for (const item of cleanup) await this.abortMultipartBestEffort(item.fileId, item.uploadId);
-    await this.scheduleNextAlarm().catch(() => {});
+    if (immediateCleanup.length) {
+      const remaining = await this.drainCleanup(immediateCleanup);
+      if (remaining.length < immediateCleanup.length) {
+        const doneSet = new Set(immediateCleanup.filter((i) => !remaining.includes(i)).map((i) => `${i.kind}:${i.fileId}`));
+        await this.state.blockConcurrencyWhile(async () => {
+          const cur = (await this.state.storage.get('cleanup')) || [];
+          const filtered = cur.filter((i) => !doneSet.has(`${i.kind}:${i.fileId}`));
+          await this.state.storage.put('cleanup', filtered);
+        });
+      }
+    }
+    await this.scheduleNextAlarm();
     return response;
+  }
+
+  // Serialize publication with begin-delete so a late KV write cannot undo
+  // a revocation. The committed receipt is already durable if KV fails.
+  async publishReceipt(storage, receipts, fileId, now) {
+    const receipt = receipts[fileId];
+    if (!receipt?.pendingRecord || receipt.deleteState !== 'live') return true;
+    if (receipt.expires > now) {
+      try {
+        await this.env.META.put(`f:${fileId}`, JSON.stringify(receipt.pendingRecord), {
+          expirationTtl: ttlUntil(receipt.expires),
+        });
+      } catch {
+        return false;
+      }
+      receipt.published = true;
+    }
+    delete receipt.pendingRecord;
+    await storage.put('receipts', receipts);
+    await this.env.META.delete(`u:${fileId}`).catch(() => {});
+    return true;
   }
 
   async alarm() {
     const now = Date.now();
-    let toAbort = [];
+    let cleanupSnapshot = [];
+    let toPublish = [];
+    let toDelete = [];
+    let purged = false;
+
     await this.state.blockConcurrencyWhile(async () => {
       const storage = this.state.storage;
       const meta = await storage.get('meta');
       if (!meta) return;
       const sessions = (await storage.get('sessions')) || {};
       const receipts = (await storage.get('receipts')) || {};
-      toAbort = await this.pruneStale(sessions, now);
-      if (toAbort.length) await storage.put('sessions', sessions);
+      const cleanup = (await storage.get('cleanup')) || [];
+
+      const pruned = this.pruneState(meta, sessions, cleanup, now);
+      if (pruned.changed) {
+        await storage.put('meta', meta);
+        await storage.put('sessions', sessions);
+        await storage.put('cleanup', cleanup);
+      }
+
+      cleanupSnapshot = [...cleanup];
+      for (const r of Object.values(receipts)) {
+        if (r.deleteState === 'deleting') toDelete.push({ fileId: r.fileId, limit: meta.downloadLimit || 0 });
+        else if (!r.published && r.pendingRecord && r.deleteState !== 'deleted') {
+          toPublish.push(r.fileId);
+        }
+      }
+
       const maxReceiptExp = Object.values(receipts)
-        .filter((r) => !r.deleted)
+        .filter((r) => r.deleteState !== 'deleted')
         .reduce((max, r) => Math.max(max, r.expires), meta.expires);
-      if (now >= maxReceiptExp + COUNTER_MARGIN) {
+      if (now >= maxReceiptExp + COUNTER_MARGIN && !this.hasPendingWork(sessions, receipts, cleanup)) {
         await storage.deleteAll();
+        purged = true;
       }
     });
-    for (const item of toAbort) await this.abortMultipartBestEffort(item.fileId, item.uploadId);
-    await this.scheduleNextAlarm().catch(() => {});
+
+    if (purged) return;
+
+    // Retry pending multipart/object cleanups.
+    if (cleanupSnapshot.length) {
+      const remaining = await this.drainCleanup(cleanupSnapshot);
+      const doneKeys = new Set(cleanupSnapshot.filter((i) => !remaining.includes(i)).map((i) => `${i.kind}:${i.fileId}`));
+      if (doneKeys.size) {
+        await this.state.blockConcurrencyWhile(async () => {
+          const cur = (await this.state.storage.get('cleanup')) || [];
+          await this.state.storage.put('cleanup', cur.filter((i) => !doneKeys.has(`${i.kind}:${i.fileId}`)));
+        });
+      }
+    }
+
+    for (const fileId of toPublish) {
+      await this.state.blockConcurrencyWhile(async () => {
+        const storage = this.state.storage;
+        const receipts = (await storage.get('receipts')) || {};
+        await this.publishReceipt(storage, receipts, fileId, Date.now());
+      });
+    }
+
+    // Retry owner-initiated deletions.
+    for (const item of toDelete) {
+      const ok = await this.removeObjectBestEffort(item.fileId, item.limit);
+      if (ok) {
+        await this.state.blockConcurrencyWhile(async () => {
+          const receipts = (await this.state.storage.get('receipts')) || {};
+          if (receipts[item.fileId]) {
+            receipts[item.fileId].deleteState = 'deleted';
+            receipts[item.fileId].deleted = true;
+            delete receipts[item.fileId].pendingRecord;
+            await this.state.storage.put('receipts', receipts);
+          }
+        });
+      }
+    }
+
+    // Let setAlarm errors propagate so Cloudflare retries the alarm properly.
+    await this.scheduleNextAlarm();
   }
 }
 
@@ -1383,9 +1674,12 @@ async function deleteRequestFile(request, env, ctx, id, fileId) {
   const off = requestsUnavailable(env);
   if (off) return off;
   if (!validId(id) || !validId(fileId)) return fail('not found', 404);
-  const out = await callDO(env, id, '/delete-file', { fileId });
+  const out = await callDO(env, id, '/begin-delete', { fileId });
   if (!out.ok) return fail(out.data.error || 'file not found', out.status);
+  // Only mark deleted after BOTH KV and R2 removals succeed; otherwise the
+  // receipt stays in 'deleting' state so retries and alarms finish revocation.
   await revokeById(env, ctx, fileId, out.data.limit || 0);
+  await callDO(env, id, '/finish-delete', { fileId });
   return json({ ok: true });
 }
 
@@ -1422,27 +1716,40 @@ async function guestRequestInit(request, env, id) {
   if (checked instanceof Response) return checked;
   const { size, chunk } = checked;
 
-  const fileId = randomId();
-  const session = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const initKey = typeof body.initKey === 'string' && REQ_INIT_KEY.test(body.initKey) ? body.initKey : undefined;
+  const clientSession = typeof body.session === 'string' && AUTH_SHAPE.test(body.session) ? body.session : null;
+  const session = clientSession || b64url(crypto.getRandomValues(new Uint8Array(32)));
   const sessionHash = await sha256(session);
+  const fileId = randomId();
 
   const reserved = await callDO(env, id, '/reserve', {
     secretHash,
     fileId,
     sessionHash,
+    initKey,
     size,
     chunk,
     kid: typeof body.kid === 'string' && KID_SHAPE.test(body.kid) ? body.kid : undefined,
   });
   if (!reserved.ok) return fail(reserved.data.error || 'upload rejected', reserved.status);
+  if (reserved.data.idempotent) {
+    return json({
+      id: reserved.data.fileId,
+      uploadId: reserved.data.uploadId,
+      session,
+      expires: reserved.data.fileExpires,
+      alreadyCommitted: Boolean(reserved.data.alreadyCommitted),
+      ...(reserved.data.receipt ? { receipt: reserved.data.receipt } : {}),
+    });
+  }
 
   const { fileExpires } = reserved.data;
-  const multipart = await env.BUCKET.createMultipartUpload(fileId, {
-    httpMetadata: { contentType: 'application/octet-stream' },
-    customMetadata: { expires: String(fileExpires) },
-  });
-
+  let multipart = null;
   try {
+    multipart = await env.BUCKET.createMultipartUpload(fileId, {
+      httpMetadata: { contentType: 'application/octet-stream' },
+      customMetadata: { expires: String(fileExpires) },
+    });
     await env.META.put(
       `u:${fileId}`,
       JSON.stringify({ id: fileId, size, chunk, ttl: ttlUntil(fileExpires), expires: fileExpires, limit: 0, uploadId: multipart.uploadId, requestId: id }),
@@ -1451,9 +1758,13 @@ async function guestRequestInit(request, env, id) {
     const attached = await callDO(env, id, '/attach-upload', { secretHash, fileId, sessionHash, uploadId: multipart.uploadId });
     if (!attached.ok) throw new Error(attached.data.error || 'failed to attach upload');
   } catch (err) {
-    await multipart.abort().catch(() => {});
-    await env.META.delete(`u:${fileId}`).catch(() => {});
-    await callDO(env, id, '/abort', { secretHash, fileId, sessionHash, uploadId: null }).catch(() => {});
+    if (multipart) {
+      await multipart.abort().catch(() => {});
+      await env.META.delete(`u:${fileId}`).catch(() => {});
+      await callDO(env, id, '/abort', { secretHash, fileId, sessionHash, uploadId: multipart.uploadId }).catch(() => {});
+    } else {
+      await callDO(env, id, '/release-reserve', { secretHash, fileId, sessionHash }).catch(() => {});
+    }
     throw err;
   }
 
@@ -1477,15 +1788,32 @@ async function guestRequestPart(request, env, url, id) {
   const check = await callDO(env, id, '/check-part', { secretHash, sessionHash, fileId, uploadId });
   if (!check.ok) return fail(check.data.error || 'upload rejected', check.status);
 
-  const cipherChunk = check.data.chunk + GCM_TAG;
-  if (partNumber > Math.ceil(check.data.size / cipherChunk)) return fail('part out of range');
+  const expectedLen = expectedPartLength(check.data.size, check.data.chunk, partNumber);
+  if (expectedLen === null) return fail('part out of range');
   const declared = request.headers.get('content-length');
-  if (declared !== null && Number(declared) > cipherChunk) return fail('bad part size', 413);
+  if (declared !== null) {
+    const n = Number(declared);
+    if (!Number.isSafeInteger(n) || n !== expectedLen) return fail('bad part size', 413);
+  }
 
-  const bytes = await request.arrayBuffer();
-  if (bytes.byteLength === 0 || bytes.byteLength > cipherChunk) return fail('bad part size', 413);
+  // Stream with a strict byte ceiling so chunked bodies cannot bypass expectedLen.
+  const reader = request.body?.getReader();
+  if (!reader) return fail('empty part', 400);
+  const buf = new Uint8Array(expectedLen);
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (total + value.byteLength > expectedLen) {
+      await reader.cancel().catch(() => {});
+      return fail('bad part size', 413);
+    }
+    buf.set(value, total);
+    total += value.byteLength;
+  }
+  if (total !== expectedLen) return fail('bad part size', 400);
 
-  const part = await env.BUCKET.resumeMultipartUpload(fileId, uploadId).uploadPart(partNumber, bytes);
+  const part = await env.BUCKET.resumeMultipartUpload(fileId, uploadId).uploadPart(partNumber, buf);
   return json({ partNumber: part.partNumber, etag: part.etag });
 }
 
@@ -1508,9 +1836,27 @@ async function guestRequestComplete(request, env, ctx, id) {
   if (!info.ok) return fail(info.data.error || 'invalid request link', info.status);
   if (sealedKid !== info.data.kid) return fail('sealed fragment does not match this request receiving key', 400);
 
-  const begin = await callDO(env, id, '/begin-finalize', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId });
+  const canonicalParts = [...body.parts]
+    .map((p) => ({ partNumber: Number(p?.partNumber), etag: String(p?.etag || '') }))
+    .sort((a, b) => a.partNumber - b.partNumber);
+  const completionHash = await sha256(JSON.stringify({
+    parts: canonicalParts,
+    header: body.header,
+    sealed: body.sealed,
+    auth: body.auth ?? null,
+  }));
+
+  const begin = await callDO(env, id, '/begin-finalize', {
+    secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId, completionHash,
+  });
   if (!begin.ok) return fail(begin.data.error || 'cannot complete upload', begin.status);
-  if (begin.data.alreadyCommitted) return json({ receipt: begin.data.receipt });
+  if (begin.data.alreadyCommitted) {
+    if (begin.data.pendingPublication) {
+      const published = await callDO(env, id, '/publish', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId });
+      if (!published.ok) return fail('could not publish delivery', 503);
+    }
+    return json({ receipt: begin.data.receipt });
+  }
 
   const { size, chunk, fileExpires, downloadLimit } = begin.data;
   const lastPart = Math.ceil(size / (chunk + GCM_TAG));
@@ -1531,7 +1877,6 @@ async function guestRequestComplete(request, env, ctx, id) {
   try {
     object = await env.BUCKET.resumeMultipartUpload(body.id, body.uploadId).complete(parts);
   } catch (err) {
-    // A retry after a lost response may find the object already finalized in R2.
     object = await env.BUCKET.head(body.id);
     if (!object) throw err;
   }
@@ -1558,24 +1903,28 @@ async function guestRequestComplete(request, env, ctx, id) {
   };
   if (body.auth != null) record.auth = body.auth;
 
-  await env.META.put(`f:${body.id}`, JSON.stringify(record), { expirationTtl: ttlUntil(record.expires) });
-
+  // Commit in the Durable Object BEFORE writing KV f:<id> so an uncommitted
+  // delivery can never become downloadable if close/expiry wins the race.
   const committed = await callDO(env, id, '/commit', {
     secretHash,
     sessionHash,
     fileId: body.id,
     uploadId: body.uploadId,
+    completionHash,
     sealed: body.sealed,
     auth: Boolean(body.auth),
+    record,
   });
   if (!committed.ok) {
-    // Close or expiry won the race: remove unpublished data right away.
-    await revokeById(env, ctx, body.id, record.limit).catch(() => {});
-    ctx.waitUntil(env.META.delete(`u:${body.id}`).catch(() => {}));
+    if (committed.status === 410 || committed.status === 403) {
+      await env.BUCKET.delete(body.id).catch(() => {});
+      ctx.waitUntil(env.META.delete(`u:${body.id}`).catch(() => {}));
+    }
     return fail(committed.data.error || 'this file request closed before completion', committed.status);
   }
 
-  ctx.waitUntil(env.META.delete(`u:${body.id}`).catch(() => {}));
+  const published = await callDO(env, id, '/publish', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId });
+  if (!published.ok) return fail('could not publish delivery', 503);
   return json({ receipt: committed.data.receipt });
 }
 

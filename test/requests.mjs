@@ -236,9 +236,15 @@ const req = await createRes.json();
 
 // 5. Real encrypted upload via uploadFile() with requestAuth + recipient sealing
 const origFetch = globalThis.fetch;
-globalThis.fetch = (input, init) => {
+let loseInitResponse = true;
+globalThis.fetch = async (input, init) => {
   const url = typeof input === 'string' ? input : input.url;
-  return worker.fetch(new Request(url, init), env, ctx);
+  const response = await worker.fetch(new Request(url, init), env, ctx);
+  if (loseInitResponse && response.ok && url.endsWith('/init')) {
+    loseInitResponse = false;
+    throw new TypeError('simulated lost init response');
+  }
+  return response;
 };
 
 const sampleText = 'CONFIDENTIAL_PAYLOAD_' + 'x'.repeat(2048);
@@ -250,12 +256,24 @@ const sampleFile = {
   slice: (a, b) => new Blob([sampleBytes.subarray(a, b)]),
 };
 
+const putMetadata = env.META.put.bind(env.META);
+let failPublication = true;
+env.META.put = async (key, ...args) => {
+  if (failPublication && key.startsWith('f:')) {
+    failPublication = false;
+    throw new Error('simulated KV publication failure');
+  }
+  return putMetadata(key, ...args);
+};
 const uploaded = await uploadFile(sampleFile, {
   baseUrl: ORIGIN,
   requestAuth: { requestId: req.id, secret, kid: ownerKey.kid },
   recipient: ownerKey.text,
 });
 check('guest encrypted upload returns receipt only', Boolean(uploaded.receipt?.id) && !('sealed' in uploaded.receipt));
+
+check('lost init response reuses the same multipart upload', !loseInitResponse && env.BUCKET.next === 1);
+check('retry recovers a committed upload after KV publication fails', !failPublication && Boolean(await env.META.get(`f:${uploaded.receipt.id}`)));
 
 // Verify /info still hides receipts
 const infoAfter = await (await call(env, `/api/requests/${req.id}/info`, { headers: { 'x-request-secret': secret } })).json();
@@ -297,6 +315,13 @@ const statuses = [raceA.status, raceB.status].sort();
 check('last-slot race lets exactly one init win (200 vs 409)', statuses[0] === 200 && statuses[1] === 409, JSON.stringify(statuses));
 const winner = raceA.status === 200 ? await raceA.json() : await raceB.json();
 
+const wrongSizePart = await call(env, `/api/requests/${req.id}/part?id=${winner.id}&uploadId=${winner.uploadId}&part=1`, {
+  method: 'PUT',
+  headers: { 'x-request-secret': secret, 'x-request-session': winner.session },
+  body: new Uint8Array(201),
+});
+check('part larger than its reservation is rejected', wrongSizePart.status === 413);
+
 // 7. Cross-request session rejected
 const req2 = await (await call(env, '/api/requests', {
   method: 'POST',
@@ -331,10 +356,20 @@ const badDel = await call(env, `/api/requests/${req2.id}/files/${receipt.fileId}
   headers: { authorization: `Bearer ${TOKEN}` },
 });
 check('deleting file from wrong request refused (404)', badDel.status === 404);
-const delRes = await call(env, `/api/requests/${req.id}/files/${receipt.fileId}`, {
+const deleteMetadata = env.META.delete.bind(env.META);
+env.META.delete = async (key) => {
+  if (key === `f:${receipt.fileId}`) throw new Error('simulated KV deletion failure');
+  return deleteMetadata(key);
+};
+const deleteDelivery = () => call(env, `/api/requests/${req.id}/files/${receipt.fileId}`, {
   method: 'DELETE',
   headers: { authorization: `Bearer ${TOKEN}` },
 });
+const failedDelete = await deleteDelivery();
+const deleting = await (await call(env, `/api/requests/${req.id}`, { headers: { authorization: `Bearer ${TOKEN}` } })).json();
+check('failed revocation keeps the receipt available for retry', failedDelete.status >= 500 && deleting.receipts[0]?.deleteState === 'deleting');
+env.META.delete = deleteMetadata;
+const delRes = await deleteDelivery();
 check('owner deletes delivered file (200)', delRes.status === 200);
 check('deleted file removed from KV and R2', !(await env.META.get(`f:${receipt.fileId}`)) && !(await env.BUCKET.head(receipt.fileId)));
 
