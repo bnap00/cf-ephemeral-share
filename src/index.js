@@ -55,6 +55,13 @@ const TICKET_SECRET_KEY = 'k:ticket-secret';
 const COUNTER_MARGIN = 3600e3;
 // base64url of a 32-byte value: the download auth key and its verifier.
 const AUTH_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+const KID_SHAPE = /^[A-Za-z0-9_-]{11}$/;
+const SEALED_SINGLE = /^r1\.[A-Za-z0-9_-]{87}\.([A-Za-z0-9_-]{11})\.[A-Za-z0-9_-]{64}$/;
+const REQ_MAX_FILES_CAP = 100;
+const REQ_DEFAULT_FILES = 5;
+const REQ_DEFAULT_TOTAL_BYTES = 500 * 1024 * 1024;
+const REQ_MAX_CONCURRENT = 6;
+const REQ_SESSION_IDLE = 30 * 60e3;
 
 const SECURITY_HEADERS = {
   'x-content-type-options': 'nosniff',
@@ -149,8 +156,8 @@ const BRAND_DEFAULTS = {
   tagline: 'Encrypted in your browser. Gone when it expires.',
   footer: 'AES-256-GCM in the browser \u00b7 the server stores ciphertext and cannot read the name or the contents',
   logo: '',
-  accent: '#1f6feb',
-  accentDark: '#4c8dff',
+  accent: '#0b6b5f',
+  accentDark: '#3bb5a5',
 };
 
 function brandText(value, fallback, maxLength, allowEmpty = false) {
@@ -451,6 +458,472 @@ async function resumeDownload(request, env, id, range) {
 /* ------------------------------------------------------- download counter */
 
 const counterStub = (env, id) => env.COUNTER.get(env.COUNTER.idFromName(id));
+const requestStub = (env, id) => env.REQUESTS.get(env.REQUESTS.idFromName(id));
+const requestsEnabled = (env) => Boolean(env.REQUESTS) && env.REQUESTS_ENABLED !== 'false';
+
+function parseSealedKid(sealed) {
+  if (typeof sealed !== 'string') return null;
+  const match = SEALED_SINGLE.exec(sealed);
+  return match ? match[1] : null;
+}
+
+async function hashSecretHex(secret) {
+  if (typeof secret !== 'string' || !AUTH_SHAPE.test(secret)) return null;
+  return sha256(secret);
+}
+
+/**
+ * Shared multipart parameter check for ordinary uploads and guest file
+ * requests. Returns { size, chunk, lastPart } or a Response to refuse with.
+ */
+function checkUploadParams(body, env) {
+  const size = Number(body?.size);       // ciphertext length, in bytes
+  const chunk = Number(body?.chunkSize); // plaintext chunk length, in bytes
+  if (!Number.isSafeInteger(size) || size <= 0) return fail('size required');
+  if (size > maxBytes(env)) return fail(`file exceeds the ${maxSizeMB(env)} MiB limit`, 413);
+  if (!Number.isSafeInteger(chunk) || chunk < MIN_CHUNK || chunk > MAX_CHUNK) return fail('bad chunk size');
+  const lastPart = Math.ceil(size / (chunk + GCM_TAG));
+  if (lastPart > MAX_PARTS) return fail('too many chunks', 413);
+  if (size > chunk + GCM_TAG && chunk + GCM_TAG < R2_MIN_PART) {
+    return fail(`bad chunk size: a file of more than one chunk needs chunks of at least ${R2_MIN_PART - GCM_TAG} bytes`);
+  }
+  return { size, chunk, lastPart };
+}
+
+function checkHeaderAndAuth(body) {
+  if (typeof body?.header !== 'string' || body.header.length > MAX_HEADER || !/^[A-Za-z0-9_-]+={0,2}$/.test(body.header)) {
+    return fail('bad header');
+  }
+  if (body.auth != null && (typeof body.auth !== 'string' || !AUTH_SHAPE.test(body.auth))) {
+    return fail('bad auth: expected the base64url SHA-256 of the download key');
+  }
+  return null;
+}
+
+function checkPartList(bodyParts, lastPart) {
+  if (!Array.isArray(bodyParts) || !bodyParts.length) return fail('bad request');
+  if (bodyParts.length > MAX_PARTS) return fail('too many parts');
+  const seen = new Set();
+  const parts = [];
+  for (const p of bodyParts) {
+    const partNumber = Number(p?.partNumber);
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > lastPart || seen.has(partNumber)) {
+      return fail('bad part list: part numbers must be unique integers within the file');
+    }
+    if (typeof p.etag !== 'string' || !p.etag) return fail('bad part list: every part needs its etag');
+    seen.add(partNumber);
+    parts.push({ partNumber, etag: p.etag });
+  }
+  parts.sort((a, b) => a.partNumber - b.partNumber);
+  return parts;
+}
+
+async function revokeById(env, ctx, id, limit = 0) {
+  await env.META.delete(`f:${id}`);
+  await env.BUCKET.delete(id);
+  if (env.COUNTER && limit > 0) {
+    ctx.waitUntil(
+      counterStub(env, id).fetch('https://counter/clear', { method: 'POST' })
+        .catch(() => {}),
+    );
+  }
+}
+
+/**
+ * Strongly consistent coordinator for one file request link. Keeps the guest
+ * secret digest, pinned receiving key ID, limits, active reservations,
+ * receipts and pending cleanup inside transactional storage.
+ */
+export class FileRequest {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async scheduleNextAlarm() {
+    const meta = await this.state.storage.get('meta');
+    if (!meta) return;
+    const now = Date.now();
+    const sessions = (await this.state.storage.get('sessions')) || {};
+    const receipts = (await this.state.storage.get('receipts')) || {};
+    const candidates = [];
+
+    for (const s of Object.values(sessions)) {
+      if (s.state === 'open') candidates.push(s.updated + REQ_SESSION_IDLE);
+      if (s.state === 'open' || s.state === 'finalizing') candidates.push(s.fileExpires);
+    }
+    if (meta.status === 'open') candidates.push(meta.expires);
+    const maxReceiptExp = Object.values(receipts)
+      .filter((r) => !r.deleted)
+      .reduce((max, r) => Math.max(max, r.expires), meta.expires);
+    candidates.push(maxReceiptExp + COUNTER_MARGIN);
+
+    const next = Math.min(...candidates.filter((t) => Number.isFinite(t)));
+    if (Number.isFinite(next)) await this.state.storage.setAlarm(Math.max(next, now + 5000));
+  }
+
+  async abortMultipartBestEffort(fileId, uploadId) {
+    if (!this.env?.BUCKET || !fileId || !uploadId) return;
+    await this.env.BUCKET.resumeMultipartUpload(fileId, uploadId).abort().catch(() => {});
+    await this.env.META?.delete(`u:${fileId}`).catch(() => {});
+  }
+
+  usageOf(sessions, receipts, now) {
+    let usedFiles = 0;
+    let usedBytes = 0;
+    let reservedFiles = 0;
+    let reservedBytes = 0;
+    let activeSessions = 0;
+    for (const r of Object.values(receipts)) {
+      usedFiles += 1;
+      usedBytes += r.size;
+    }
+    for (const s of Object.values(sessions)) {
+      if (s.state === 'open' || s.state === 'finalizing') {
+        const stale = s.state === 'open' && (now - s.updated >= REQ_SESSION_IDLE || s.fileExpires <= now);
+        if (!stale) {
+          reservedFiles += 1;
+          reservedBytes += s.size;
+          activeSessions += 1;
+        }
+      }
+    }
+    return { usedFiles, usedBytes, reservedFiles, reservedBytes, activeSessions };
+  }
+
+  async pruneStale(sessions, now) {
+    const aborted = [];
+    for (const s of Object.values(sessions)) {
+      if (s.state === 'open' && (now - s.updated >= REQ_SESSION_IDLE || s.fileExpires <= now)) {
+        s.state = 'aborted';
+        s.updated = now;
+        aborted.push({ fileId: s.fileId, uploadId: s.uploadId });
+      }
+    }
+    return aborted;
+  }
+
+  async checkSecret(meta, secretHash) {
+    if (!meta || typeof secretHash !== 'string' || secretHash.length !== 64 || meta.secretHash.length !== 64) return false;
+    let diff = 0;
+    for (let i = 0; i < 64; i++) diff |= secretHash.charCodeAt(i) ^ meta.secretHash.charCodeAt(i);
+    return diff === 0;
+  }
+
+  async fetch(request) {
+    const { pathname } = new URL(request.url);
+    const body = request.method === 'POST' ? await request.json().catch(() => null) : null;
+    const out = (data, status = 200) => new Response(JSON.stringify(data), {
+      status,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
+
+    let cleanup = [];
+    let response;
+
+    await this.state.blockConcurrencyWhile(async () => {
+      const storage = this.state.storage;
+      const now = Date.now();
+      let meta = await storage.get('meta');
+      const sessions = (await storage.get('sessions')) || {};
+      const receipts = (await storage.get('receipts')) || {};
+
+      if (pathname === '/create') {
+        if (meta) { response = out({ error: 'request already exists' }, 409); return; }
+        meta = {
+          id: body.id,
+          secretHash: body.secretHash,
+          kid: body.kid,
+          label: body.label,
+          maxFiles: body.maxFiles,
+          maxTotalBytes: body.maxTotalBytes,
+          maxFileBytes: body.maxFileBytes,
+          expires: body.expires,
+          fileTtl: body.fileTtl,
+          downloadLimit: body.downloadLimit,
+          created: now,
+          status: 'open',
+        };
+        await storage.put('meta', meta);
+        await storage.put('sessions', {});
+        await storage.put('receipts', {});
+        response = out({ meta });
+        return;
+      }
+
+      if (!meta) { response = out({ error: 'request not found or expired' }, 404); return; }
+
+      if (pathname === '/owner') {
+        cleanup = await this.pruneStale(sessions, now);
+        if (cleanup.length) await storage.put('sessions', sessions);
+        const usage = this.usageOf(sessions, receipts, now);
+        const effectiveStatus = meta.status === 'closed' ? 'closed' : meta.expires <= now ? 'expired' : 'open';
+        const list = Object.values(receipts)
+          .filter((r) => !r.deleted && r.expires > now)
+          .sort((a, b) => b.created - a.created);
+        response = out({
+          id: meta.id,
+          label: meta.label,
+          kid: meta.kid,
+          status: effectiveStatus,
+          created: meta.created,
+          expires: meta.expires,
+          fileTtl: meta.fileTtl,
+          downloadLimit: meta.downloadLimit,
+          maxFiles: meta.maxFiles,
+          maxTotalBytes: meta.maxTotalBytes,
+          maxFileBytes: meta.maxFileBytes,
+          usedFiles: usage.usedFiles,
+          usedBytes: usage.usedBytes,
+          reservedFiles: usage.reservedFiles,
+          reservedBytes: usage.reservedBytes,
+          receipts: list,
+          now,
+        });
+        return;
+      }
+
+      if (pathname === '/close') {
+        meta.status = 'closed';
+        meta.closedAt = meta.closedAt || now;
+        for (const s of Object.values(sessions)) {
+          if (s.state === 'open') {
+            s.state = 'aborted';
+            s.updated = now;
+            cleanup.push({ fileId: s.fileId, uploadId: s.uploadId });
+          }
+        }
+        await storage.put('meta', meta);
+        await storage.put('sessions', sessions);
+        response = out({ ok: true, status: 'closed', aborted: cleanup });
+        return;
+      }
+
+      if (pathname === '/delete-file') {
+        const receipt = receipts[body?.fileId];
+        if (!receipt || receipt.deleted) { response = out({ error: 'file not found in this request' }, 404); return; }
+        receipt.deleted = true;
+        await storage.put('receipts', receipts);
+        response = out({ ok: true, fileId: receipt.fileId, limit: meta.downloadLimit });
+        return;
+      }
+
+      // Guest endpoints below all require a matching secret digest.
+      if (!(await this.checkSecret(meta, body?.secretHash))) {
+        response = out({ error: 'invalid request link' }, 403);
+        return;
+      }
+
+      if (pathname === '/info') {
+        cleanup = await this.pruneStale(sessions, now);
+        if (cleanup.length) await storage.put('sessions', sessions);
+        const usage = this.usageOf(sessions, receipts, now);
+        const status = meta.status === 'closed'
+          ? 'closed'
+          : meta.expires <= now
+            ? 'expired'
+            : usage.usedFiles >= meta.maxFiles || usage.usedBytes >= meta.maxTotalBytes
+              ? 'full'
+              : 'open';
+        response = out({
+          id: meta.id,
+          label: meta.label,
+          kid: meta.kid,
+          status,
+          expires: meta.expires,
+          fileTtl: meta.fileTtl,
+          downloadLimit: meta.downloadLimit,
+          maxFiles: meta.maxFiles,
+          usedFiles: usage.usedFiles,
+          reservedFiles: usage.reservedFiles,
+          maxTotalBytes: meta.maxTotalBytes,
+          usedBytes: usage.usedBytes,
+          reservedBytes: usage.reservedBytes,
+          maxFileBytes: meta.maxFileBytes,
+          now,
+        });
+        return;
+      }
+
+      if (pathname === '/reserve') {
+        cleanup = await this.pruneStale(sessions, now);
+        if (meta.status !== 'open') {
+          if (cleanup.length) await storage.put('sessions', sessions);
+          response = out({ error: 'this file request has been closed' }, 410); return;
+        }
+        if (meta.expires <= now) {
+          if (cleanup.length) await storage.put('sessions', sessions);
+          response = out({ error: 'this file request has expired' }, 410); return;
+        }
+        if (body.kid && body.kid !== meta.kid) {
+          response = out({ error: 'receiving key does not match this request' }, 400); return;
+        }
+        const usage = this.usageOf(sessions, receipts, now);
+        if (usage.activeSessions >= REQ_MAX_CONCURRENT) {
+          response = out({ error: 'too many uploads in progress for this request; wait a moment and retry' }, 429); return;
+        }
+        if (usage.usedFiles + usage.reservedFiles + 1 > meta.maxFiles) {
+          response = out({ error: 'this request has reached its file limit' }, 409); return;
+        }
+        if (body.size > meta.maxFileBytes) {
+          response = out({ error: `file exceeds this request's per-file limit` }, 413); return;
+        }
+        if (usage.usedBytes + usage.reservedBytes + body.size > meta.maxTotalBytes) {
+          response = out({ error: 'not enough space left in this request for that file' }, 413); return;
+        }
+        const fileExpires = Math.min(now + meta.fileTtl * 1000, meta.expires + meta.fileTtl * 1000);
+        const session = {
+          fileId: body.fileId,
+          uploadId: null,
+          sessionHash: body.sessionHash,
+          size: body.size,
+          chunk: body.chunk,
+          fileExpires,
+          created: now,
+          updated: now,
+          state: 'open',
+        };
+        sessions[body.fileId] = session;
+        await storage.put('sessions', sessions);
+        response = out({ ok: true, fileId: body.fileId, fileExpires });
+        return;
+      }
+
+      if (pathname === '/attach-upload') {
+        const s = sessions[body?.fileId];
+        if (!s || s.state !== 'open') { response = out({ error: 'unknown upload session' }, 404); return; }
+        s.uploadId = body.uploadId;
+        s.updated = now;
+        await storage.put('sessions', sessions);
+        response = out({ ok: true });
+        return;
+      }
+
+      // Session-scoped guest operations below.
+      const session = sessions[body?.fileId];
+      if (!session || session.uploadId !== body?.uploadId
+        || !(await this.checkSecret({ secretHash: session.sessionHash }, body?.sessionHash))) {
+        response = out({ error: 'invalid upload session' }, 403);
+        return;
+      }
+
+      if (pathname === '/check-part') {
+        if (meta.status !== 'open' || meta.expires <= now) {
+          response = out({ error: 'this file request is no longer accepting uploads' }, 410); return;
+        }
+        if (session.state !== 'open' || session.fileExpires <= now) {
+          response = out({ error: 'this upload session is no longer active' }, 410); return;
+        }
+        session.updated = now;
+        await storage.put('sessions', sessions);
+        response = out({ ok: true, size: session.size, chunk: session.chunk });
+        return;
+      }
+
+      if (pathname === '/begin-finalize') {
+        if (session.state === 'committed' && session.receipt) {
+          response = out({ alreadyCommitted: true, receipt: session.receipt }); return;
+        }
+        if (meta.status !== 'open' || meta.expires <= now) {
+          response = out({ error: 'this file request is no longer accepting uploads' }, 410); return;
+        }
+        if (session.state === 'aborted' || session.fileExpires <= now) {
+          response = out({ error: 'this upload session has expired or was cancelled' }, 410); return;
+        }
+        session.state = 'finalizing';
+        session.updated = now;
+        await storage.put('sessions', sessions);
+        response = out({
+          ok: true,
+          size: session.size,
+          chunk: session.chunk,
+          fileExpires: session.fileExpires,
+          downloadLimit: meta.downloadLimit,
+        });
+        return;
+      }
+
+      if (pathname === '/revert-finalize') {
+        if (session.state === 'finalizing') {
+          session.state = 'open';
+          session.updated = now;
+          await storage.put('sessions', sessions);
+        }
+        response = out({ ok: true });
+        return;
+      }
+
+      if (pathname === '/commit') {
+        if (session.state === 'committed' && session.receipt) {
+          response = out({ ok: true, receipt: session.receipt, alreadyCommitted: true }); return;
+        }
+        if (meta.status !== 'open' || meta.expires <= now || session.state !== 'finalizing' || session.fileExpires <= now) {
+          session.state = 'aborted';
+          session.updated = now;
+          await storage.put('sessions', sessions);
+          response = out({ error: 'this file request closed before completion finished', discard: true }, 410);
+          return;
+        }
+        const receipt = {
+          fileId: session.fileId,
+          size: session.size,
+          created: session.created,
+          expires: session.fileExpires,
+          sealed: body.sealed,
+          auth: Boolean(body.auth),
+          protected: false,
+          deleted: false,
+        };
+        receipts[session.fileId] = receipt;
+        session.state = 'committed';
+        session.receipt = { id: receipt.fileId, size: receipt.size, created: receipt.created, expires: receipt.expires };
+        session.updated = now;
+        await storage.put('receipts', receipts);
+        await storage.put('sessions', sessions);
+        response = out({ ok: true, receipt: session.receipt });
+        return;
+      }
+
+      if (pathname === '/abort') {
+        if (session.state === 'open' || session.state === 'finalizing') {
+          session.state = 'aborted';
+          session.updated = now;
+          await storage.put('sessions', sessions);
+        }
+        response = out({ ok: true });
+        return;
+      }
+
+      response = out({ error: 'not found' }, 404);
+    });
+
+    for (const item of cleanup) await this.abortMultipartBestEffort(item.fileId, item.uploadId);
+    await this.scheduleNextAlarm().catch(() => {});
+    return response;
+  }
+
+  async alarm() {
+    const now = Date.now();
+    let toAbort = [];
+    await this.state.blockConcurrencyWhile(async () => {
+      const storage = this.state.storage;
+      const meta = await storage.get('meta');
+      if (!meta) return;
+      const sessions = (await storage.get('sessions')) || {};
+      const receipts = (await storage.get('receipts')) || {};
+      toAbort = await this.pruneStale(sessions, now);
+      if (toAbort.length) await storage.put('sessions', sessions);
+      const maxReceiptExp = Object.values(receipts)
+        .filter((r) => !r.deleted)
+        .reduce((max, r) => Math.max(max, r.expires), meta.expires);
+      if (now >= maxReceiptExp + COUNTER_MARGIN) {
+        await storage.deleteAll();
+      }
+    });
+    for (const item of toAbort) await this.abortMultipartBestEffort(item.fileId, item.uploadId);
+    await this.scheduleNextAlarm().catch(() => {});
+  }
+}
 
 /**
  * Atomically spends one download of a limited share in its DownloadCounter.
@@ -542,18 +1015,9 @@ async function uploadInit(request, env) {
   const body = await request.json().catch(() => null);
   if (!body) return fail('bad request');
 
-  const size = Number(body.size);       // ciphertext length, in bytes
-  const chunk = Number(body.chunkSize); // plaintext chunk length, in bytes
-  if (!Number.isSafeInteger(size) || size <= 0) return fail('size required');
-  if (size > maxBytes(env)) return fail(`file exceeds the ${maxSizeMB(env)} MiB limit`, 413);
-  if (!Number.isSafeInteger(chunk) || chunk < MIN_CHUNK || chunk > MAX_CHUNK) return fail('bad chunk size');
-  if (Math.ceil(size / (chunk + GCM_TAG)) > MAX_PARTS) return fail('too many chunks', 413);
-
-  // R2 multipart needs every part but the last to be at least 5 MiB; a
-  // smaller chunk would only fail at complete, after the whole upload.
-  if (size > chunk + GCM_TAG && chunk + GCM_TAG < R2_MIN_PART) {
-    return fail(`bad chunk size: a file of more than one chunk needs chunks of at least ${R2_MIN_PART - GCM_TAG} bytes`);
-  }
+  const checked = checkUploadParams(body, env);
+  if (checked instanceof Response) return checked;
+  const { size, chunk } = checked;
 
   const ttl = Math.min(Math.max(Math.trunc(Number(body.ttl)) || 86400, 60), MAX_TTL);
   // A garbled limit used to become "unlimited". Absent or null (what older CLI
@@ -624,31 +1088,15 @@ async function uploadComplete(request, env, ctx, url) {
 
   const body = await request.json().catch(() => null);
   if (!body || !validId(body.id) || !Array.isArray(body.parts) || !body.parts.length) return fail('bad request');
-  if (typeof body.header !== 'string' || body.header.length > MAX_HEADER || !/^[A-Za-z0-9_-]+={0,2}$/.test(body.header)) {
-    return fail('bad header');
-  }
-  // Optional: older clients do not send it, and their shares are never challenged.
-  if (body.auth != null && (typeof body.auth !== 'string' || !AUTH_SHAPE.test(body.auth))) {
-    return fail('bad auth: expected the base64url SHA-256 of the download key');
-  }
+  const headerErr = checkHeaderAndAuth(body);
+  if (headerErr) return headerErr;
 
   const pending = await env.META.get(`u:${body.id}`, 'json');
   if (!pending || pending.uploadId !== body.uploadId) return fail('unknown upload', 404);
-  if (body.parts.length > MAX_PARTS) return fail('too many parts');
 
   const lastPart = Math.ceil(pending.size / (pending.chunk + GCM_TAG));
-  const seen = new Set();
-  const parts = [];
-  for (const p of body.parts) {
-    const partNumber = Number(p?.partNumber);
-    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > lastPart || seen.has(partNumber)) {
-      return fail('bad part list: part numbers must be unique integers within the file');
-    }
-    if (typeof p.etag !== 'string' || !p.etag) return fail('bad part list: every part needs its etag');
-    seen.add(partNumber);
-    parts.push({ partNumber, etag: p.etag });
-  }
-  parts.sort((a, b) => a.partNumber - b.partNumber);
+  const parts = checkPartList(body.parts, lastPart);
+  if (parts instanceof Response) return parts;
 
   const multipart = env.BUCKET.resumeMultipartUpload(pending.id, pending.uploadId);
 
@@ -840,14 +1288,312 @@ async function revoke(request, env, ctx, id) {
   const token = request.headers.get('x-delete-token') || '';
   if (!token || !(await secretEquals(record.del, await sha256(token)))) return fail('bad delete token', 403);
 
-  await env.META.delete(`f:${id}`);
-  await env.BUCKET.delete(record.id);
-  // Best effort: the counter's own alarm clears it at expiry anyway.
-  if (env.COUNTER && record.limit > 0) {
-    ctx.waitUntil(
-      counterStub(env, record.id).fetch('https://counter/clear', { method: 'POST' })
-        .catch((err) => logError(request, err, { step: 'revoke' })),
+  await revokeById(env, ctx, id, record.limit);
+  return json({ ok: true });
+}
+
+/* ---------------------------------------------------------- file requests */
+
+async function callDO(env, requestId, pathname, payload = null) {
+  const res = await requestStub(env, requestId).fetch(`https://request${pathname}`, {
+    method: payload ? 'POST' : 'GET',
+    ...(payload ? { body: JSON.stringify(payload), headers: { 'content-type': 'application/json' } } : {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, ok: res.ok, data };
+}
+
+function requestsUnavailable(env) {
+  if (!requestsEnabled(env)) {
+    return fail('file requests are disabled: configure the REQUESTS Durable Object binding in wrangler.toml', 503);
+  }
+  return null;
+}
+
+async function createRequest(request, env) {
+  if (!(await authorized(request, env))) return denied(env);
+  if (await throttled(request, env, 'UPLOAD_LIMIT')) return fail('too many requests, slow down', 429);
+  const off = requestsUnavailable(env);
+  if (off) return off;
+
+  const body = await request.json().catch(() => null);
+  if (!body) return fail('bad request');
+
+  const id = validId(body.id) ? body.id : randomId();
+  const secretHash = typeof body.secretHash === 'string' && /^[0-9a-f]{64}$/.test(body.secretHash)
+    ? body.secretHash
+    : await hashSecretHex(body.secret);
+  if (!secretHash) return fail('secretHash or 32-byte base64url secret required');
+  if (typeof body.kid !== 'string' || !KID_SHAPE.test(body.kid)) return fail('valid receiving key id (kid) required');
+
+  const label = typeof body.label === 'string' ? body.label.trim().slice(0, 80) : '';
+  const ttl = Math.min(Math.max(Math.trunc(Number(body.ttl)) || 86400, 60), MAX_TTL);
+  const fileTtl = Math.min(Math.max(Math.trunc(Number(body.fileTtl)) || ttl, 60), MAX_TTL);
+  const maxFiles = Math.min(Math.max(Math.trunc(Number(body.maxFiles)) || REQ_DEFAULT_FILES, 1), REQ_MAX_FILES_CAP);
+  const instanceCap = maxBytes(env);
+  const rawTotal = Number(body.maxTotalBytes);
+  const maxTotalBytes = Number.isSafeInteger(rawTotal) && rawTotal > 0
+    ? Math.min(rawTotal, instanceCap * maxFiles)
+    : Math.min(REQ_DEFAULT_TOTAL_BYTES, instanceCap * maxFiles);
+  const maxFileBytes = Math.min(instanceCap, maxTotalBytes);
+  const downloadLimit = body.downloadLimit != null
+    ? Math.min(Math.max(Math.trunc(Number(body.downloadLimit)) || 0, 0), 1e6)
+    : 0;
+  const expires = Date.now() + ttl * 1000;
+
+  const out = await callDO(env, id, '/create', {
+    id, secretHash, kid: body.kid, label, maxFiles, maxTotalBytes, maxFileBytes, expires, fileTtl, downloadLimit,
+  });
+  if (!out.ok) return fail(out.data.error || 'could not create request', out.status);
+  return json({
+    id,
+    label,
+    kid: body.kid,
+    expires,
+    fileTtl,
+    maxFiles,
+    maxTotalBytes,
+    maxFileBytes,
+    downloadLimit,
+    status: 'open',
+  }, 201);
+}
+
+async function getOwnerRequest(request, env, id) {
+  if (!(await authorized(request, env))) return denied(env);
+  const off = requestsUnavailable(env);
+  if (off) return off;
+  if (!validId(id)) return fail('not found', 404);
+  const out = await callDO(env, id, '/owner', {});
+  return json(out.data, out.status);
+}
+
+async function closeOwnerRequest(request, env, id) {
+  if (!(await authorized(request, env))) return denied(env);
+  const off = requestsUnavailable(env);
+  if (off) return off;
+  if (!validId(id)) return fail('not found', 404);
+  const out = await callDO(env, id, '/close', {});
+  if (!out.ok) return fail(out.data.error || 'could not close request', out.status);
+  return json({ ok: true, status: 'closed' });
+}
+
+async function deleteRequestFile(request, env, ctx, id, fileId) {
+  if (!(await authorized(request, env))) return denied(env);
+  const off = requestsUnavailable(env);
+  if (off) return off;
+  if (!validId(id) || !validId(fileId)) return fail('not found', 404);
+  const out = await callDO(env, id, '/delete-file', { fileId });
+  if (!out.ok) return fail(out.data.error || 'file not found', out.status);
+  await revokeById(env, ctx, fileId, out.data.limit || 0);
+  return json({ ok: true });
+}
+
+async function guestSecretHash(request) {
+  return hashSecretHex(request.headers.get('x-request-secret'));
+}
+
+async function guestSessionHash(request) {
+  return hashSecretHex(request.headers.get('x-request-session'));
+}
+
+async function guestRequestInfo(request, env, id) {
+  if (await throttled(request, env, 'DOWNLOAD_LIMIT', 'DOWNLOAD_LIMIT:req')) return fail('too many requests', 429);
+  const off = requestsUnavailable(env);
+  if (off) return off;
+  if (!validId(id)) return fail('not found', 404);
+  const secretHash = await guestSecretHash(request);
+  if (!secretHash) return fail('invalid request link', 403);
+  const out = await callDO(env, id, '/info', { secretHash });
+  return json(out.data, out.status);
+}
+
+async function guestRequestInit(request, env, id) {
+  if (await throttled(request, env, 'UPLOAD_LIMIT')) return fail('too many uploads, slow down', 429);
+  const off = requestsUnavailable(env);
+  if (off) return off;
+  if (!validId(id)) return fail('not found', 404);
+  const secretHash = await guestSecretHash(request);
+  if (!secretHash) return fail('invalid request link', 403);
+
+  const body = await request.json().catch(() => null);
+  if (!body) return fail('bad request');
+  const checked = checkUploadParams(body, env);
+  if (checked instanceof Response) return checked;
+  const { size, chunk } = checked;
+
+  const fileId = randomId();
+  const session = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const sessionHash = await sha256(session);
+
+  const reserved = await callDO(env, id, '/reserve', {
+    secretHash,
+    fileId,
+    sessionHash,
+    size,
+    chunk,
+    kid: typeof body.kid === 'string' && KID_SHAPE.test(body.kid) ? body.kid : undefined,
+  });
+  if (!reserved.ok) return fail(reserved.data.error || 'upload rejected', reserved.status);
+
+  const { fileExpires } = reserved.data;
+  const multipart = await env.BUCKET.createMultipartUpload(fileId, {
+    httpMetadata: { contentType: 'application/octet-stream' },
+    customMetadata: { expires: String(fileExpires) },
+  });
+
+  try {
+    await env.META.put(
+      `u:${fileId}`,
+      JSON.stringify({ id: fileId, size, chunk, ttl: ttlUntil(fileExpires), expires: fileExpires, limit: 0, uploadId: multipart.uploadId, requestId: id }),
+      { metadata: { created: Date.now() }, expirationTtl: PENDING_TTL },
     );
+    const attached = await callDO(env, id, '/attach-upload', { secretHash, fileId, sessionHash, uploadId: multipart.uploadId });
+    if (!attached.ok) throw new Error(attached.data.error || 'failed to attach upload');
+  } catch (err) {
+    await multipart.abort().catch(() => {});
+    await env.META.delete(`u:${fileId}`).catch(() => {});
+    await callDO(env, id, '/abort', { secretHash, fileId, sessionHash, uploadId: null }).catch(() => {});
+    throw err;
+  }
+
+  return json({ id: fileId, uploadId: multipart.uploadId, session, expires: fileExpires });
+}
+
+async function guestRequestPart(request, env, url, id) {
+  const off = requestsUnavailable(env);
+  if (off) return off;
+  if (!validId(id)) return fail('not found', 404);
+  const secretHash = await guestSecretHash(request);
+  const sessionHash = await guestSessionHash(request);
+  if (!secretHash || !sessionHash) return fail('invalid upload credentials', 403);
+
+  const fileId = url.searchParams.get('id');
+  const uploadId = url.searchParams.get('uploadId');
+  const partNumber = Number(url.searchParams.get('part'));
+  if (!validId(fileId) || !uploadId) return fail('bad part request');
+  if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > MAX_PARTS) return fail('bad part number');
+
+  const check = await callDO(env, id, '/check-part', { secretHash, sessionHash, fileId, uploadId });
+  if (!check.ok) return fail(check.data.error || 'upload rejected', check.status);
+
+  const cipherChunk = check.data.chunk + GCM_TAG;
+  if (partNumber > Math.ceil(check.data.size / cipherChunk)) return fail('part out of range');
+  const declared = request.headers.get('content-length');
+  if (declared !== null && Number(declared) > cipherChunk) return fail('bad part size', 413);
+
+  const bytes = await request.arrayBuffer();
+  if (bytes.byteLength === 0 || bytes.byteLength > cipherChunk) return fail('bad part size', 413);
+
+  const part = await env.BUCKET.resumeMultipartUpload(fileId, uploadId).uploadPart(partNumber, bytes);
+  return json({ partNumber: part.partNumber, etag: part.etag });
+}
+
+async function guestRequestComplete(request, env, ctx, id) {
+  const off = requestsUnavailable(env);
+  if (off) return off;
+  if (!validId(id)) return fail('not found', 404);
+  const secretHash = await guestSecretHash(request);
+  const sessionHash = await guestSessionHash(request);
+  if (!secretHash || !sessionHash) return fail('invalid upload credentials', 403);
+
+  const body = await request.json().catch(() => null);
+  if (!body || !validId(body.id) || !body.uploadId || !Array.isArray(body.parts) || !body.parts.length) return fail('bad request');
+  const headerErr = checkHeaderAndAuth(body);
+  if (headerErr) return headerErr;
+  const sealedKid = parseSealedKid(body.sealed);
+  if (!sealedKid) return fail('a valid single-recipient sealed fragment is required');
+
+  const info = await callDO(env, id, '/info', { secretHash });
+  if (!info.ok) return fail(info.data.error || 'invalid request link', info.status);
+  if (sealedKid !== info.data.kid) return fail('sealed fragment does not match this request receiving key', 400);
+
+  const begin = await callDO(env, id, '/begin-finalize', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId });
+  if (!begin.ok) return fail(begin.data.error || 'cannot complete upload', begin.status);
+  if (begin.data.alreadyCommitted) return json({ receipt: begin.data.receipt });
+
+  const { size, chunk, fileExpires, downloadLimit } = begin.data;
+  const lastPart = Math.ceil(size / (chunk + GCM_TAG));
+  const parts = checkPartList(body.parts, lastPart);
+  if (parts instanceof Response) {
+    await callDO(env, id, '/revert-finalize', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId }).catch(() => {});
+    return parts;
+  }
+
+  if (fileExpires <= Date.now()) {
+    await env.BUCKET.resumeMultipartUpload(body.id, body.uploadId).abort().catch(() => {});
+    await env.META.delete(`u:${body.id}`).catch(() => {});
+    await callDO(env, id, '/abort', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId }).catch(() => {});
+    return fail('this upload took too long and expired before finishing', 410);
+  }
+
+  let object;
+  try {
+    object = await env.BUCKET.resumeMultipartUpload(body.id, body.uploadId).complete(parts);
+  } catch (err) {
+    // A retry after a lost response may find the object already finalized in R2.
+    object = await env.BUCKET.head(body.id);
+    if (!object) throw err;
+  }
+
+  if (typeof object?.size === 'number' && object.size !== size) {
+    await env.BUCKET.delete(body.id).catch(() => {});
+    await env.META.delete(`u:${body.id}`).catch(() => {});
+    await callDO(env, id, '/abort', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId }).catch(() => {});
+    return fail('uploaded size does not match declared size');
+  }
+
+  const deleteToken = randomId(32);
+  const record = {
+    id: body.id,
+    size,
+    chunk,
+    header: body.header,
+    protected: false,
+    created: Date.now(),
+    expires: fileExpires,
+    limit: downloadLimit || 0,
+    downloads: 0,
+    del: await sha256(deleteToken),
+  };
+  if (body.auth != null) record.auth = body.auth;
+
+  await env.META.put(`f:${body.id}`, JSON.stringify(record), { expirationTtl: ttlUntil(record.expires) });
+
+  const committed = await callDO(env, id, '/commit', {
+    secretHash,
+    sessionHash,
+    fileId: body.id,
+    uploadId: body.uploadId,
+    sealed: body.sealed,
+    auth: Boolean(body.auth),
+  });
+  if (!committed.ok) {
+    // Close or expiry won the race: remove unpublished data right away.
+    await revokeById(env, ctx, body.id, record.limit).catch(() => {});
+    ctx.waitUntil(env.META.delete(`u:${body.id}`).catch(() => {}));
+    return fail(committed.data.error || 'this file request closed before completion', committed.status);
+  }
+
+  ctx.waitUntil(env.META.delete(`u:${body.id}`).catch(() => {}));
+  return json({ receipt: committed.data.receipt });
+}
+
+async function guestRequestAbort(request, env, id) {
+  const off = requestsUnavailable(env);
+  if (off) return off;
+  if (!validId(id)) return fail('not found', 404);
+  const secretHash = await guestSecretHash(request);
+  const sessionHash = await guestSessionHash(request);
+  if (!secretHash || !sessionHash) return fail('invalid upload credentials', 403);
+
+  const body = await request.json().catch(() => null);
+  if (!body || !validId(body.id) || !body.uploadId) return fail('bad request');
+
+  const aborted = await callDO(env, id, '/abort', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId });
+  if (aborted.ok) {
+    await env.BUCKET.resumeMultipartUpload(body.id, body.uploadId).abort().catch(() => {});
+    await env.META.delete(`u:${body.id}`).catch(() => {});
   }
   return json({ ok: true });
 }
@@ -862,6 +1608,13 @@ async function handleApi(request, env, ctx, url) {
       configured: Boolean(env.UPLOAD_TOKEN),
       brand: getBrandConfig(env),
       downloadAuth: authEnforced(env) ? 'enforce' : 'optional',
+      requestsEnabled: requestsEnabled(env),
+      requestDefaults: {
+        maxFiles: REQ_DEFAULT_FILES,
+        maxTotalBytes: REQ_DEFAULT_TOTAL_BYTES,
+        ttl: 86400,
+        fileTtl: 86400,
+      },
     });
   }
   // Lets the UI unlock without starting an upload. Rate-limited like uploads,
@@ -878,6 +1631,25 @@ async function handleApi(request, env, ctx, url) {
   if (method === 'PUT' && path === '/upload/part') return uploadPart(request, env, url);
   if (method === 'POST' && path === '/upload/complete') return uploadComplete(request, env, ctx, url);
   if (method === 'POST' && path === '/upload/abort') return uploadAbort(request, env);
+
+  if (method === 'POST' && path === '/requests') return createRequest(request, env);
+  const reqOwner = path.match(/^\/requests\/([^/]+)$/);
+  if (reqOwner && method === 'GET') return getOwnerRequest(request, env, reqOwner[1]);
+  const reqClose = path.match(/^\/requests\/([^/]+)\/close$/);
+  if (reqClose && method === 'POST') return closeOwnerRequest(request, env, reqClose[1]);
+  const reqDelFile = path.match(/^\/requests\/([^/]+)\/files\/([^/]+)$/);
+  if (reqDelFile && method === 'DELETE') return deleteRequestFile(request, env, ctx, reqDelFile[1], reqDelFile[2]);
+
+  const reqInfo = path.match(/^\/requests\/([^/]+)\/info$/);
+  if (reqInfo && method === 'GET') return guestRequestInfo(request, env, reqInfo[1]);
+  const reqInit = path.match(/^\/requests\/([^/]+)\/init$/);
+  if (reqInit && method === 'POST') return guestRequestInit(request, env, reqInit[1]);
+  const reqPart = path.match(/^\/requests\/([^/]+)\/part$/);
+  if (reqPart && method === 'PUT') return guestRequestPart(request, env, url, reqPart[1]);
+  const reqComplete = path.match(/^\/requests\/([^/]+)\/complete$/);
+  if (reqComplete && method === 'POST') return guestRequestComplete(request, env, ctx, reqComplete[1]);
+  const reqAbort = path.match(/^\/requests\/([^/]+)\/abort$/);
+  if (reqAbort && method === 'POST') return guestRequestAbort(request, env, reqAbort[1]);
 
   const file = path.match(/^\/f\/([^/]+)$/);
   if (file && method === 'GET') {
@@ -1011,10 +1783,15 @@ export default {
     }
 
     // Existing static assets are served before the Worker runs, so this only
-    // handles /f/<id> share pages and /keys (receiving keys): same single-page app, no server rendering,
-    // and the key in the fragment is never part of the request. Nothing else
+    // handles /f/<id> share pages, /r/<id> guest file request pages, /requests,
+    // and /keys (receiving keys): same single-page app, no server rendering,
+    // and keys/secrets in the fragment are never part of the request. Nothing else
     // gets the app - an unknown path is a 404, not a soft landing.
-    if (!/^\/f\/[A-Za-z0-9]{16,32}\/?$/.test(url.pathname) && !/^\/keys\/?$/.test(url.pathname)) {
+    const isAppRoute = /^\/f\/[A-Za-z0-9]{16,32}\/?$/.test(url.pathname)
+      || /^\/r\/[A-Za-z0-9]{16,32}\/?$/.test(url.pathname)
+      || /^\/requests\/?$/.test(url.pathname)
+      || /^\/keys\/?$/.test(url.pathname);
+    if (!isAppRoute) {
       return new Response('not found', { status: 404, headers: { ...SECURITY_HEADERS, 'content-type': 'text/plain' } });
     }
 

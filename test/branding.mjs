@@ -4,7 +4,7 @@ import { getBrandConfig } from '../src/index.js';
 const defaults = getBrandConfig();
 assert.equal(defaults.name, 'ephemeral');
 assert.equal(defaults.logo, '');
-assert.equal(defaults.accent, '#1f6feb');
+assert.equal(defaults.accent, '#0b6b5f');
 
 const custom = getBrandConfig({
   BRAND_NAME: '  Acme Share  ',
