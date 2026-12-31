@@ -1684,13 +1684,19 @@ async function uploadView(configReady) {
 const REQ_STORE_KEY = 'file-requests';
 const REQ_SECRET_SHAPE = /^[A-Za-z0-9_-]{43}$/;
 
+let unsavedRequests = null;
 const readSavedRequests = () => {
+  if (unsavedRequests) return unsavedRequests;
   try {
     const parsed = JSON.parse(readKey('localStorage', REQ_STORE_KEY) || '[]');
     return Array.isArray(parsed) ? parsed : [];
   } catch { return []; }
 };
-const writeSavedRequests = (list) => writeKey('localStorage', REQ_STORE_KEY, JSON.stringify(list));
+const writeSavedRequests = (list) => {
+  const saved = writeKey('localStorage', REQ_STORE_KEY, JSON.stringify(list));
+  unsavedRequests = saved ? null : list;
+  return saved;
+};
 
 function rememberRequest(entry) {
   const list = readSavedRequests().filter((item) => item.id !== entry.id);
@@ -1767,7 +1773,9 @@ async function requestsView(configReady) {
     $('#req-submit').disabled = !enabled;
   };
 
+  let requestRender = 0;
   const renderRequests = async () => {
+    const render = ++requestRender;
     const container = $('#req-list');
     const saved = readSavedRequests();
     container.replaceChildren();
@@ -1776,6 +1784,7 @@ async function requestsView(configReady) {
 
     const token = tokenStore.get();
     for (const item of saved) {
+      if (render !== requestRender) return;
       const block = document.createElement('article');
       block.className = 'request-item';
 
@@ -2040,8 +2049,9 @@ async function requestsView(configReady) {
       $('#req-created-box').hidden = false;
       $('#req-form').hidden = true;
       $('#req-label').value = '';
-      rememberRequest({ ...created, created: Date.now() });
-      say('Request link ready — copy and send it before leaving this page.', 'ok');
+      const saved = rememberRequest({ ...created, created: Date.now() });
+      if (saved) say('Request link ready — copy and send it before leaving this page.', 'ok');
+      else say('Request created, but browser storage is unavailable. Keep this page open to access its inbox.', 'error');
       await renderRequests();
       $('#req-created-link').focus();
       $('#req-created-link').select();
@@ -2194,9 +2204,9 @@ async function requestGuestView(requestId) {
       meta.className = 'recent-time';
       meta.textContent = r.ok
         ? `Sent · ${bytes(r.size)} · expires in ${countdown(r.expires - Date.now())}`
-        : `Failed — ${r.error}`;
+        : r.unconfirmed ? 'Delivery unconfirmed. Check with the recipient before resending.' : `Failed — ${r.error}`;
       li.append(name, meta);
-      if (!r.ok) {
+      if (!r.ok && !r.unconfirmed) {
         const retry = document.createElement('button');
         retry.type = 'button';
         retry.className = 'ghost btn-sm';
@@ -2213,15 +2223,17 @@ async function requestGuestView(requestId) {
     }
   };
 
+  const encryptedSize = (f) => f.size + Math.max(1, Math.ceil(f.size / CHUNK)) * TAG;
   const pickGuestFiles = (incoming) => {
+    if (guestAborter) return;
     const list = Array.from(incoming || []);
     const filesLeft = Math.max(0, info.maxFiles - info.usedFiles - (info.reservedFiles || 0) - guestFiles.length);
-    const bytesLeft = Math.max(0, info.maxTotalBytes - info.usedBytes - (info.reservedBytes || 0) - totalSize(guestFiles));
+    const bytesLeft = Math.max(0, info.maxTotalBytes - info.usedBytes - (info.reservedBytes || 0) - guestFiles.reduce((sum, file) => sum + encryptedSize(file), 0));
     let skipped = 0;
     let remainingSlots = filesLeft;
     let remainingBytes = bytesLeft;
     for (const f of list) {
-      const cipherEst = f.size + Math.max(1, Math.ceil(f.size / CHUNK)) * TAG;
+      const cipherEst = encryptedSize(f);
       if (remainingSlots <= 0 || cipherEst > remainingBytes || cipherEst > info.maxFileBytes) {
         skipped += 1;
         continue;
@@ -2275,7 +2287,7 @@ async function requestGuestView(requestId) {
 
     try {
       for (let i = 0; i < queue.length; i += 1) {
-        if (signal.aborted) break;
+        if (signal.aborted) { guestFiles.push(...queue.slice(i)); break; }
         const file = queue[i];
         setProgress(bar, 0, `0% · file ${i + 1}/${queue.length}`);
         say(`Encrypting and sending ${isolate(file.name)}...`);
@@ -2294,8 +2306,11 @@ async function requestGuestView(requestId) {
           sentCount += 1;
         } catch (err) {
           $('#guest-cancel').disabled = false;
-          if (signal.aborted) break;
-          receipts.unshift({ ok: false, name: file.name, size: file.size, error: err.message || 'upload failed', file });
+          if (signal.aborted) { guestFiles.push(...queue.slice(i)); break; }
+          receipts.unshift({
+            ok: false, name: file.name, size: file.size, error: err.message || 'upload failed',
+            file, unconfirmed: Boolean(err.deliveryUnconfirmed),
+          });
         }
         renderReceipts();
       }
@@ -2303,13 +2318,14 @@ async function requestGuestView(requestId) {
       renderState();
       if (signal.aborted) say('Upload cancelled.');
       else if (sentCount === queue.length) say(`${sentCount} file${sentCount === 1 ? '' : 's'} encrypted and sent.`, 'ok');
-      else say(`${sentCount} of ${queue.length} sent. Use Retry for any failed files.`, 'error');
+      else say(`${sentCount} of ${queue.length} confirmed. Check the result for each file.`, 'error');
     } finally {
       guestAborter = null;
       $('#guest-progress').hidden = true;
       $('#guest-cancel').hidden = true;
       $('#guest-send').hidden = false;
       $('#guest-drop').removeAttribute('aria-disabled');
+      renderGuestPicked();
     }
   });
 

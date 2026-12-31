@@ -62,6 +62,10 @@ class FakeR2 {
         return { partNumber: num, etag };
       },
       async complete(parts) {
+        if (r2.failNextComplete) {
+          r2.failNextComplete = false;
+          throw new Error('simulated R2 completion failure');
+        }
         const u = get();
         const chunks = parts.map(({ partNumber, etag }) => {
           const p = u.parts.get(partNumber);
@@ -266,6 +270,7 @@ env.META.put = async (key, ...args) => {
   }
   return putMetadata(key, ...args);
 };
+env.BUCKET.failNextComplete = true;
 const uploaded = await uploadFile(sampleFile, {
   baseUrl: ORIGIN,
   requestAuth: { requestId: req.id, secret, kid: ownerKey.kid },
@@ -273,6 +278,7 @@ const uploaded = await uploadFile(sampleFile, {
 });
 check('guest encrypted upload returns receipt only', Boolean(uploaded.receipt?.id) && !('sealed' in uploaded.receipt));
 
+check('transient R2 completion failure is retryable on the same upload', !env.BUCKET.failNextComplete && Boolean(uploaded.receipt?.id));
 check('lost init response reuses the same multipart upload', !loseInitResponse && env.BUCKET.next === 1);
 check('retry recovers a committed upload after KV publication fails', !failPublication && Boolean(await env.META.get(`f:${uploaded.receipt.id}`)));
 

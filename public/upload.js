@@ -246,7 +246,10 @@ export async function uploadFile(file, opts = {}) {
         sealed: sealedKey,
         ...(auth && typeof box.auth === 'string' ? { auth: box.auth } : {}),
       }),
-    }));
+    })).catch((err) => {
+      if (retryable(err)) err.deliveryUnconfirmed = true;
+      throw err;
+    });
     return { receipt: done.receipt };
   }
 

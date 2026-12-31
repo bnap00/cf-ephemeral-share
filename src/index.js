@@ -689,6 +689,7 @@ export class FileRequest {
       const finalizeExpired = s.state === 'finalizing' && (now >= (s.leaseUntil || (s.updated + REQ_FINALIZE_LEASE)) || s.fileExpires <= now);
       if (openStale) {
         newlyQueued.push({ kind: 'multipart', fileId: s.fileId, uploadId: s.uploadId });
+        if (s.completionHash) newlyQueued.push({ kind: 'object', fileId: s.fileId });
         delete sessions[key];
         changed = true;
       } else if (finalizeExpired) {
@@ -802,6 +803,7 @@ export class FileRequest {
             const item = { kind: 'multipart', fileId: s.fileId, uploadId: s.uploadId };
             cleanup.push(item);
             immediateCleanup.push(item);
+            if (s.completionHash) cleanup.push({ kind: 'object', fileId: s.fileId });
             delete sessions[key];
           }
         }
@@ -965,7 +967,7 @@ export class FileRequest {
       }
 
       if (pathname === '/check-part') {
-        if (session.state !== 'open' || session.fileExpires <= now) {
+        if (session.state !== 'open' || session.completionHash || session.fileExpires <= now) {
           response = out({ error: 'this upload session is no longer active' }, 410); return;
         }
         session.updated = now;
@@ -994,11 +996,11 @@ export class FileRequest {
         if (session.state === 'aborted' || session.fileExpires <= now) {
           response = out({ error: 'this upload session has expired or was cancelled' }, 410); return;
         }
-        // Exclusive finalization lock: reject concurrent duplicate finalizers.
+        if (session.completionHash && body.completionHash !== session.completionHash) {
+          response = out({ error: 'finalization payload does not match previous attempt' }, 409); return;
+        }
+        // Only the current finalizer can release its claim for a matching retry.
         if (session.state === 'finalizing') {
-          if (body.completionHash && session.completionHash && body.completionHash !== session.completionHash) {
-            response = out({ error: 'finalization payload does not match previous attempt' }, 409); return;
-          }
           response = out({ error: 'finalization already in progress; retry shortly' }, 429);
           return;
         }
@@ -1018,10 +1020,10 @@ export class FileRequest {
       }
 
       if (pathname === '/revert-finalize') {
-        if (session.state === 'finalizing') {
+        if (session.state === 'finalizing' && body.completionHash === session.completionHash) {
           session.state = 'open';
           delete session.leaseUntil;
-          delete session.completionHash;
+          if (body.invalidParts) delete session.completionHash;
           session.updated = now;
           await storage.put('sessions', sessions);
         }
@@ -1092,6 +1094,7 @@ export class FileRequest {
           const item = { kind: 'multipart', fileId: session.fileId, uploadId: session.uploadId };
           cleanup.push(item);
           immediateCleanup.push(item);
+          if (session.completionHash) cleanup.push({ kind: 'object', fileId: session.fileId });
           delete sessions[session.fileId];
           await storage.put('sessions', sessions);
           await storage.put('cleanup', cleanup);
@@ -1727,14 +1730,13 @@ async function guestRequestInit(request, env, id) {
   const sessionHash = await sha256(session);
   const fileId = randomId();
 
-  const reserved = await callDO(env, id, '/reserve', {
-    secretHash,
-    fileId,
-    sessionHash,
-    initKey,
-    size,
-    chunk,
+  const reserveParams = {
+    secretHash, fileId, sessionHash, initKey, size, chunk,
     kid: typeof body.kid === 'string' && KID_SHAPE.test(body.kid) ? body.kid : undefined,
+  };
+  const reserved = await callDO(env, id, '/reserve', reserveParams).catch(async (err) => {
+    await callDO(env, id, '/release-reserve', { secretHash, fileId, sessionHash }).catch(() => {});
+    throw err;
   });
   if (!reserved.ok) return fail(reserved.data.error || 'upload rejected', reserved.status);
   if (reserved.data.idempotent) {
@@ -1862,11 +1864,14 @@ async function guestRequestComplete(request, env, ctx, id) {
     return json({ receipt: begin.data.receipt });
   }
 
+  const claim = { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId, completionHash };
+  const releaseClaim = (invalidParts = false) =>
+    callDO(env, id, '/revert-finalize', { ...claim, invalidParts }).catch(() => {});
   const { size, chunk, fileExpires, downloadLimit } = begin.data;
   const lastPart = Math.ceil(size / (chunk + GCM_TAG));
   const parts = checkPartList(body.parts, lastPart);
   if (parts instanceof Response) {
-    await callDO(env, id, '/revert-finalize', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId }).catch(() => {});
+    await releaseClaim(true);
     return parts;
   }
 
@@ -1881,8 +1886,11 @@ async function guestRequestComplete(request, env, ctx, id) {
   try {
     object = await env.BUCKET.resumeMultipartUpload(body.id, body.uploadId).complete(parts);
   } catch (err) {
-    object = await env.BUCKET.head(body.id);
-    if (!object) throw err;
+    object = await env.BUCKET.head(body.id).catch(() => null);
+    if (!object) {
+      await releaseClaim();
+      throw err;
+    }
   }
 
   if (typeof object?.size === 'number' && object.size !== size) {
@@ -1918,8 +1926,12 @@ async function guestRequestComplete(request, env, ctx, id) {
     sealed: body.sealed,
     auth: Boolean(body.auth),
     record,
+  }).catch(async (err) => {
+    await releaseClaim();
+    throw err;
   });
   if (!committed.ok) {
+    if (committed.status >= 500) await releaseClaim();
     if (committed.status === 410 || committed.status === 403) {
       await env.BUCKET.delete(body.id).catch(() => {});
       ctx.waitUntil(env.META.delete(`u:${body.id}`).catch(() => {}));
