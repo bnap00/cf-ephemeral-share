@@ -265,10 +265,10 @@ function syncEnvelope() {
   const limitVal = $('#limit')?.value;
   ttlEl.textContent = `Expires in ${ttlOpt}`;
   limitEl.textContent = limitVal === '0'
-    ? 'Unlimited reads'
+    ? 'Unlimited downloads'
     : limitVal === '1'
-      ? 'Burn after 1 read'
-      : `${limitVal} reads max`;
+      ? 'Burn after 1 download'
+      : `${limitVal} downloads max`;
   pwEl.hidden = !$('#password')?.value.trim();
 }
 
@@ -1107,7 +1107,7 @@ async function unlock(id, linkKey) {
     $('#burn-note').hidden = false;
   }
   $('#get').hidden = false;
-  $('#get').focus();
+  if (state.meta.protected) $('#get').focus();
 }
 
 /** Decrypts a text share into the page rather than onto the disk. It is small
@@ -1566,7 +1566,7 @@ async function keysView() {
     try {
       await keys.createKey($('#key-label').value);
       $('#key-label').value = '';
-      say('receiving key created - copy its public key to the agent', 'ok');
+      say('Receiving key created. Copy its public key to the agent or use it for a file request.', 'ok');
       await render();
     } catch (err) {
       say(err.message || 'could not create a key', 'error');
@@ -1782,19 +1782,21 @@ async function requestsView(configReady) {
       const head = document.createElement('div');
       head.className = 'request-head';
       const titleWrap = document.createElement('div');
+      const titleRow = document.createElement('div');
+      titleRow.className = 'request-title-row';
       const title = document.createElement('h4');
       title.className = 'request-title';
       title.append(bdi(item.label || 'Untitled request'));
       const meta = document.createElement('div');
       meta.className = 'request-meta';
-      titleWrap.append(title, meta);
-
-      const headActions = document.createElement('div');
-      headActions.className = 'request-head-actions';
       const badge = document.createElement('span');
       badge.className = 'badge badge-closed';
       badge.textContent = 'Checking';
-      headActions.append(badge);
+      titleRow.append(title, badge);
+      titleWrap.append(titleRow, meta);
+
+      const headActions = document.createElement('div');
+      headActions.className = 'request-head-actions';
       head.append(titleWrap, headActions);
       block.append(head);
 
@@ -1830,9 +1832,20 @@ async function requestsView(configReady) {
       badge.className = `badge badge-${statusName}`;
       badge.textContent = statusName.charAt(0).toUpperCase() + statusName.slice(1);
 
-      const timeLeft = live.expires > Date.now() ? `closes in ${countdown(live.expires - Date.now())}` : 'closed';
+      const timeLeft = live.expires > Date.now() ? `Closes in ${countdown(live.expires - Date.now())}` : 'Closed';
       const hasLocalKey = localKeys.some((k) => k.kid === live.kid);
-      meta.textContent = `${live.usedFiles} of ${live.maxFiles} files · ${bytes(live.usedBytes)} / ${bytes(live.maxTotalBytes)} · ${timeLeft} · key ${live.kid}${hasLocalKey ? '' : ' (key not on this device)'}`;
+      meta.replaceChildren();
+      for (const piece of [
+        `${live.usedFiles} of ${live.maxFiles} files`,
+        `${bytes(live.usedBytes)} / ${bytes(live.maxTotalBytes)}`,
+        timeLeft,
+        `Key ${live.kid}${hasLocalKey ? '' : ' (not on this device)'}`,
+      ]) {
+        const span = document.createElement('span');
+        span.className = 'meta-item';
+        span.textContent = piece;
+        meta.append(span);
+      }
 
       const track = document.createElement('div');
       track.className = 'track';
@@ -1912,7 +1925,7 @@ async function requestsView(configReady) {
           info.append(rid, rmeta);
 
           const openLink = document.createElement('a');
-          openLink.className = 'button-link primary btn-sm';
+          openLink.className = 'button-link ghost btn-sm';
           openLink.href = `${location.origin}/f/${r.fileId}#${r.sealed}`;
           openLink.target = '_blank';
           openLink.rel = 'noopener noreferrer';

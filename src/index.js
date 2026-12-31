@@ -154,7 +154,7 @@ const validId = (id) => typeof id === 'string' && /^[A-Za-z0-9]{16,32}$/.test(id
 const BRAND_DEFAULTS = {
   name: 'ephemeral',
   tagline: 'Encrypted in your browser. Gone when it expires.',
-  footer: 'AES-256-GCM in the browser \u00b7 the server stores ciphertext and cannot read the name or the contents',
+  footer: 'AES-256-GCM in browser \u00b7 server stores ciphertext only',
   logo: '',
   accent: '#0b6b5f',
   accentDark: '#3bb5a5',

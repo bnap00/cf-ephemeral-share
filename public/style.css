@@ -485,8 +485,22 @@ code { font-family: var(--mono); font-size: 0.86em; }
 }
 
 .status:empty { min-height: 0; margin: 0; }
-.status.ok { color: var(--ok); font-weight: 550; }
-.status.error { color: var(--error); font-weight: 550; }
+.status.ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border: 1px solid color-mix(in srgb, var(--ok) 25%, transparent);
+  border-radius: var(--radius-control);
+  padding: 0.55rem 0.75rem;
+  font-weight: 550;
+}
+.status.error {
+  color: var(--error);
+  background: var(--error-soft);
+  border: 1px solid color-mix(in srgb, var(--error) 25%, transparent);
+  border-radius: var(--radius-control);
+  padding: 0.55rem 0.75rem;
+  font-weight: 550;
+}
 
 /* ------------------------------------------------------------- mode tabs */
 
@@ -647,11 +661,18 @@ select:focus-visible, textarea:focus-visible, input:not([type="checkbox"]):focus
   border-color: var(--accent);
 }
 
+input::placeholder, textarea::placeholder {
+  color: var(--muted);
+  font-weight: 400;
+  opacity: 0.85;
+}
+
 input[readonly] {
   background: var(--well);
   border-color: var(--line);
   font-family: var(--mono);
   font-size: 0.82rem;
+  text-overflow: ellipsis;
 }
 
 #text {
@@ -768,8 +789,15 @@ button:active:not(:disabled), .button-link:active {
 }
 
 button:disabled {
-  opacity: 0.45;
+  opacity: 0.55;
   cursor: not-allowed;
+}
+
+.primary:disabled {
+  background: var(--well);
+  border-color: var(--line);
+  color: var(--muted);
+  opacity: 1;
 }
 
 button:focus-visible, .button-link:focus-visible {
@@ -973,6 +1001,13 @@ button:focus-visible, .button-link:focus-visible {
   flex-wrap: wrap;
 }
 
+.request-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+
 .request-title {
   margin: 0;
   font-size: 1rem;
@@ -983,11 +1018,15 @@ button:focus-visible, .button-link:focus-visible {
 .request-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.35rem 1rem;
+  gap: 0.25rem 0.9rem;
   margin-top: 0.4rem;
   font-size: 0.82rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.request-meta .meta-item {
+  white-space: nowrap;
 }
 
 .badge {

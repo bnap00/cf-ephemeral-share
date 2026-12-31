@@ -130,7 +130,7 @@
             <span id="env-cipher">AES-256-GCM</span>
           </span>
           <span id="env-ttl" class="envelope-item">Expires in 1 day</span>
-          <span id="env-limit" class="envelope-item">Unlimited reads</span>
+          <span id="env-limit" class="envelope-item">Unlimited downloads</span>
           <span id="env-pw" class="envelope-item" hidden>Password protected</span>
         </div>
 
@@ -186,7 +186,7 @@
             <label class="field-cell wide">
               <span>Password (optional second factor, sent separately)</span>
               <span class="linkbox">
-                <input type="text" id="password" autocomplete="off" placeholder="none" spellcheck="false">
+                <input type="text" id="password" autocomplete="off" placeholder="Optional password" spellcheck="false">
                 <button id="generate" class="ghost" type="button">Generate</button>
               </span>
             </label>
@@ -344,6 +344,7 @@
             <h3>Your requests</h3>
             <button id="req-refresh" class="ghost btn-sm" type="button">Refresh</button>
           </div>
+          <p class="hint">Filenames stay encrypted until you open a file in this browser.</p>
           <p id="req-empty" class="empty-note">No file requests saved in this browser yet. Create one above to share an upload link.</p>
           <div id="req-list" class="request-list"></div>
         </div>
@@ -496,7 +497,7 @@
     </main>
 
     <footer id="site-footer">
-      <p id="brand-footer" class="hint">AES-256-GCM in the browser · the server stores ciphertext and cannot read the name or the contents</p>
+      <p id="brand-footer" class="hint">AES-256-GCM in browser · server stores ciphertext only</p>
     </footer>
   </div>
 </div>
