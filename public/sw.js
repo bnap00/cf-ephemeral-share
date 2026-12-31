@@ -9,7 +9,7 @@
  * script beside it is a version skew); the cache is only the offline and
  * slow-network fallback.
  */
-const CACHE = 'ephemeral-shell-v6';
+const CACHE = 'ephemeral-shell-v7';
 const SHELL = [
   '/',
   '/style.css',
@@ -59,7 +59,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/f/')) return; // never cache
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/f/') || url.pathname.startsWith('/r/')) return; // never cache
 
   const path = url.pathname;
   if (!SHELL.includes(path)) return; // unknown path: let the network 404 it

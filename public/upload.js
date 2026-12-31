@@ -38,7 +38,7 @@
  * Complete is deliberately not cancellable: aborting it mid-flight can leave
  * the share created server-side with its delete token never received.
  */
-import { CHUNK, beginEncrypt } from './crypto.js';
+import { CHUNK, beginEncrypt, sealLinkKey, randomBytes, b64urlEncode } from './crypto.js';
 
 export const PARALLEL = 3;  // part uploads in flight
 export const ATTEMPTS = 9;  // per request; ~45-90 s of backoff, enough to outlast a 60 s rate-limit window
@@ -137,17 +137,44 @@ export async function uploadFile(file, opts = {}) {
   const {
     baseUrl = '', token = '', ttl, limit, password = null, salt, signal,
     parallel = PARALLEL, onProgress, onBeforeComplete, auth = true,
+    recipient = null, requestAuth = null,
   } = opts;
   const box = await beginEncrypt(file, password, salt ? { salt } : {});
-  const jsonHeaders = bearer(token, { 'content-type': 'application/json' });
+  const isRequest = requestAuth != null;
+  if (isRequest && (!requestAuth.requestId || !requestAuth.secret)) {
+    throw new Error('incomplete request upload credentials');
+  }
+  const baseHeaders = isRequest
+    ? { 'x-request-secret': requestAuth.secret }
+    : bearer(token);
+  const jsonHeaders = { ...baseHeaders, 'content-type': 'application/json' };
   if (signal?.aborted) throw aborted(signal);
 
-  const init = await withRetry(() => request(`${baseUrl}/api/upload/init`, {
+  const initUrl = isRequest
+    ? `${baseUrl}/api/requests/${requestAuth.requestId}/init`
+    : `${baseUrl}/api/upload/init`;
+  const sealedKey = isRequest ? await sealLinkKey(box.linkKey, recipient) : null;
+  const requestInit = isRequest ? {
+    size: box.cipherSize,
+    chunkSize: CHUNK,
+    kid: requestAuth.kid,
+    initKey: b64urlEncode(randomBytes(16)),
+    session: b64urlEncode(randomBytes(32)),
+  } : null;
+
+  const init = await withRetry(() => request(initUrl, {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ size: box.cipherSize, chunkSize: CHUNK, ttl: typeof ttl === 'function' ? ttl() : ttl, limit }),
+    body: JSON.stringify(requestInit ?? { size: box.cipherSize, chunkSize: CHUNK, ttl: typeof ttl === 'function' ? ttl() : ttl, limit }),
     signal,
   }), { signal });
+
+  if (init.alreadyCommitted) return { receipt: init.receipt };
+
+  const sessionHeaders = isRequest
+    ? { ...baseHeaders, 'x-request-session': init.session }
+    : baseHeaders;
+  const sessionJsonHeaders = { ...sessionHeaders, 'content-type': 'application/json' };
 
   // One controller per file: a part that fails for good stops its siblings
   // instead of letting them push the rest of the file into a dead upload.
@@ -159,8 +186,22 @@ export async function uploadFile(file, opts = {}) {
   const parts = new Array(box.chunks);
   let sent = 0;
   let next = 0;
-  const partUrl = (n) =>
-    `${baseUrl}/api/upload/part?id=${init.id}&uploadId=${encodeURIComponent(init.uploadId)}&part=${n}`;
+  const partUrl = (n) => (isRequest
+    ? `${baseUrl}/api/requests/${requestAuth.requestId}/part?id=${init.id}&uploadId=${encodeURIComponent(init.uploadId)}&part=${n}`
+    : `${baseUrl}/api/upload/part?id=${init.id}&uploadId=${encodeURIComponent(init.uploadId)}&part=${n}`);
+
+  const abortCurrent = async () => {
+    if (!isRequest) return abortUpload(baseUrl, token, init.id, init.uploadId);
+    const sendAbort = fetch(`${baseUrl}/api/requests/${requestAuth.requestId}/abort`, {
+      method: 'POST',
+      headers: sessionJsonHeaders,
+      body: JSON.stringify({ id: init.id, uploadId: init.uploadId }),
+      keepalive: true,
+    }).catch(() => {});
+    let timer;
+    await Promise.race([sendAbort, new Promise((r) => { timer = setTimeout(r, ABORT_WAIT); })]);
+    clearTimeout(timer);
+  };
 
   const worker = async () => {
     try {
@@ -168,7 +209,7 @@ export async function uploadFile(file, opts = {}) {
         const index = next++;
         const sealed = await box.chunk(index);
         const result = await withRetry(() => request(partUrl(index + 1), {
-          method: 'PUT', body: sealed, headers: bearer(token), signal: local.signal,
+          method: 'PUT', body: sealed, headers: sessionHeaders, signal: local.signal,
         }), { signal: local.signal });
         parts[index] = { partNumber: index + 1, etag: result.etag };
         sent += sealed.length;
@@ -186,13 +227,32 @@ export async function uploadFile(file, opts = {}) {
     await Promise.all(Array.from({ length: Math.min(parallel, box.chunks) }, worker));
     if (local.signal.aborted) throw aborted(signal);
   } catch (err) {
-    await abortUpload(baseUrl, token, init.id, init.uploadId);
+    await abortCurrent();
     throw signal?.aborted ? aborted(signal) : err;
   } finally {
     signal?.removeEventListener('abort', relay);
   }
 
   onBeforeComplete?.();
+  if (isRequest) {
+    const done = await withRetry(() => request(`${baseUrl}/api/requests/${requestAuth.requestId}/complete`, {
+      method: 'POST',
+      headers: sessionJsonHeaders,
+      body: JSON.stringify({
+        id: init.id,
+        uploadId: init.uploadId,
+        parts,
+        header: box.header,
+        sealed: sealedKey,
+        ...(auth && typeof box.auth === 'string' ? { auth: box.auth } : {}),
+      }),
+    })).catch((err) => {
+      if (retryable(err)) err.deliveryUnconfirmed = true;
+      throw err;
+    });
+    return { receipt: done.receipt };
+  }
+
   // Complete is not idempotent: only a request that never got an answer is
   // repeated, and a failure here does not abort (the share may exist).
   const done = await withRetry(() => request(`${baseUrl}/api/upload/complete`, {

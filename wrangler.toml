@@ -80,6 +80,21 @@ MAX_SIZE_MB = "5120"
 # tag = "v1"
 # new_sqlite_classes = ["DownloadCounter"]
 
+# Optional file request coordinator. Enables "Request files by link" (/r/<id>
+# and /requests) so external senders can upload files encrypted to a recipient's
+# browser-held receiving key without holding UPLOAD_TOKEN. Each request gets a
+# SQLite-backed Durable Object that enforces file count, total size, concurrent
+# uploads, and deadlines atomically. Ordinary shares continue to work when this
+# binding is absent. Keep previously deployed migrations and use a new tag
+# for a newly added class. The tag below assumes DownloadCounter used v1.
+# [[durable_objects.bindings]]
+# name = "REQUESTS"
+# class_name = "FileRequest"
+#
+# [[migrations]]
+# tag = "v2"
+# new_sqlite_classes = ["FileRequest"]
+
 # Optional per-IP throttles. Uncomment to enable; without them the Worker still
 # works without rate limiting. Pick namespace IDs unique to this application.
 # UPLOAD_LIMIT counts upload inits and token checks: a bundle of N files costs
