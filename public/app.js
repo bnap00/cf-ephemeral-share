@@ -101,6 +101,26 @@ function show(view) {
   for (const el of document.querySelectorAll('[data-view]')) {
     el.hidden = el.dataset.view !== view;
   }
+  const nav = $('#app-nav');
+  const showNav = view === 'upload' || view === 'result' || view === 'requests' || view === 'keys';
+  if (nav) nav.hidden = !showNav;
+  const activeMap = { upload: '#nav-send', result: '#nav-send', requests: '#nav-requests', keys: '#nav-keys' };
+  for (const sel of ['#nav-send', '#nav-requests', '#nav-keys']) {
+    const link = $(sel);
+    if (!link) continue;
+    const on = activeMap[view] === sel;
+    link.classList.toggle('is-active', on);
+    if (on) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  const tDefault = $('#trust-default');
+  const tReq = $('#trust-request');
+  const tFile = $('#trust-file');
+  if (tDefault && tReq && tFile) {
+    tDefault.hidden = view === 'request-guest' || view === 'file';
+    tReq.hidden = view !== 'request-guest';
+    tFile.hidden = view !== 'file';
+  }
 }
 
 function status(el, message, kind = '') {
@@ -140,10 +160,18 @@ function applyBrand(brand) {
   }
 
   const logo = $('#brand-logo');
+  const fallbackMark = $('#brand-mark-fallback');
   if (brand.logo) {
     logo.src = brand.logo;
     logo.hidden = false;
-    logo.addEventListener('error', () => { logo.hidden = true; }, { once: true });
+    if (fallbackMark) fallbackMark.hidden = true;
+    logo.addEventListener('error', () => {
+      logo.hidden = true;
+      if (fallbackMark) fallbackMark.hidden = false;
+    }, { once: true });
+  } else {
+    logo.hidden = true;
+    if (fallbackMark) fallbackMark.hidden = false;
   }
 
   const root = document.documentElement.style;
@@ -228,8 +256,25 @@ function textFiles() {
   return [new File([body], name, { type: NOTE_TYPE })];
 }
 
+function syncEnvelope() {
+  const ttlEl = $('#env-ttl');
+  const limitEl = $('#env-limit');
+  const pwEl = $('#env-pw');
+  if (!ttlEl || !limitEl || !pwEl) return;
+  const ttlOpt = $('#ttl')?.selectedOptions?.[0]?.textContent || '1 day';
+  const limitVal = $('#limit')?.value;
+  ttlEl.textContent = `Expires in ${ttlOpt}`;
+  limitEl.textContent = limitVal === '0'
+    ? 'Unlimited reads'
+    : limitVal === '1'
+      ? 'Burn after 1 read'
+      : `${limitVal} reads max`;
+  pwEl.hidden = !$('#password')?.value.trim();
+}
+
 function syncSend() {
   $('#send').disabled = state.mode === 'text' ? !$('#text').value : state.files.length === 0;
+  syncEnvelope();
 }
 
 const TABS = ['#mode-files', '#mode-text'];
@@ -263,7 +308,9 @@ function wireText() {
       target.focus();
     });
   }
-  $('#limit').addEventListener('change', () => { state.limitTouched = true; });
+  $('#limit').addEventListener('change', () => { state.limitTouched = true; syncEnvelope(); });
+  $('#ttl').addEventListener('change', syncEnvelope);
+  $('#password').addEventListener('input', syncEnvelope);
   // Encoding a multi-megabyte paste on every keystroke is wasted work; the
   // Send button still follows each keystroke.
   let sizeTimer = null;
@@ -1550,7 +1597,7 @@ const isStandalone = () =>
 /** `retry` is a remembered token whose check failed for a reason other than
     being wrong (offline, rate limited, server error): it is kept, and Unlock
     with an empty field tries it again. */
-function gateView(configReady, retry = null) {
+function gateView(configReady, retry = null, onUnlocked = null) {
   show('gate');
   const input = $('#gate-token');
   // Installed as an app: there is no tab to close, so default to remembering
@@ -1567,7 +1614,8 @@ function gateView(configReady, retry = null) {
     status($('#gate-status'), 'checking...');
     try {
       await unlockGate(token, $('#gate-remember').checked);
-      uploadView(configReady);
+      if (onUnlocked) onUnlocked(configReady);
+      else uploadView(configReady);
     } catch (err) {
       if (!typed && err.status === 401) { tokenStore.clear(); retry = null; }
       status($('#gate-status'), gateMessage(err), 'error');
@@ -1617,9 +1665,10 @@ async function uploadView(configReady) {
   wireText();
   wireLock();
   renderRecent();
+  syncEnvelope();
   $('#send').addEventListener('click', upload);
   $('#cancel').addEventListener('click', cancelUpload);
-  $('#generate').addEventListener('click', () => { $('#password').value = generatePassword(); });
+  $('#generate').addEventListener('click', () => { $('#password').value = generatePassword(); syncEnvelope(); });
   $('#copy').addEventListener('click', () => copy($('#link'), $('#copy')));
   $('#copy-password').addEventListener('click', () => copy($('#password-out'), $('#copy-password')));
   $('#again').addEventListener('click', () => location.assign('/'));
@@ -1628,6 +1677,631 @@ async function uploadView(configReady) {
   if (state.config) {
     $('#limit-note').textContent = `up to ${limitText()} per file`;
   }
+}
+
+/* --------------------------------------------------------- file requests */
+
+const REQ_STORE_KEY = 'file-requests';
+const REQ_SECRET_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+
+const readSavedRequests = () => {
+  try {
+    const parsed = JSON.parse(readKey('localStorage', REQ_STORE_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+};
+const writeSavedRequests = (list) => writeKey('localStorage', REQ_STORE_KEY, JSON.stringify(list));
+
+function rememberRequest(entry) {
+  const list = readSavedRequests().filter((item) => item.id !== entry.id);
+  list.unshift({
+    id: entry.id,
+    label: entry.label || 'Untitled request',
+    kid: entry.kid,
+    created: entry.created || Date.now(),
+    expires: entry.expires,
+  });
+  return writeSavedRequests(list);
+}
+
+function durationLabel(seconds) {
+  const s = Number(seconds);
+  if (!Number.isFinite(s) || s <= 0) return '24h';
+  if (s >= 86400 && s % 86400 === 0) return `${s / 86400}d`;
+  if (s >= 3600 && s % 3600 === 0) return `${s / 3600}h`;
+  return `${Math.max(1, Math.round(s / 60))}m`;
+}
+
+function parseGuestFragment(rawHash) {
+  const frag = String(rawHash || '').replace(/^#/, '');
+  const dot = frag.indexOf('.');
+  if (dot <= 0) return null;
+  const secret = frag.slice(0, dot);
+  const pubkey = frag.slice(dot + 1);
+  if (!REQ_SECRET_SHAPE.test(secret) || !pubkey.startsWith('efpk1.')) return null;
+  return { secret, pubkey };
+}
+
+async function requestsView(configReady) {
+  show('requests');
+  await configReady;
+  const say = (msg, kind = '') => status($('#req-status'), msg, kind);
+  const enabled = Boolean(state.config?.requestsEnabled);
+  $('#req-disabled-banner').hidden = enabled;
+  $('#req-new-toggle').disabled = !enabled;
+
+  const keys = await import('./keys.js');
+  let localKeys = [];
+
+  const populateKeys = async () => {
+    const select = $('#req-key');
+    select.replaceChildren();
+    if (!keys.keystoreAvailable()) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'Key storage unavailable in this browser';
+      select.append(opt);
+      $('#req-submit').disabled = true;
+      $('#req-create-key').disabled = true;
+      return;
+    }
+    try {
+      localKeys = await keys.listKeys();
+    } catch {
+      localKeys = [];
+    }
+    if (!localKeys.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No receiving keys yet — click Create key';
+      select.append(opt);
+      $('#req-submit').disabled = true;
+      return;
+    }
+    for (const k of localKeys) {
+      const opt = document.createElement('option');
+      opt.value = k.kid;
+      opt.textContent = `${k.label} (${k.kid})`;
+      select.append(opt);
+    }
+    $('#req-submit').disabled = !enabled;
+  };
+
+  const renderRequests = async () => {
+    const container = $('#req-list');
+    const saved = readSavedRequests();
+    container.replaceChildren();
+    $('#req-empty').hidden = saved.length > 0;
+    if (!saved.length) return;
+
+    const token = tokenStore.get();
+    for (const item of saved) {
+      const block = document.createElement('article');
+      block.className = 'request-item';
+
+      const head = document.createElement('div');
+      head.className = 'request-head';
+      const titleWrap = document.createElement('div');
+      const title = document.createElement('h4');
+      title.className = 'request-title';
+      title.append(bdi(item.label || 'Untitled request'));
+      const meta = document.createElement('div');
+      meta.className = 'request-meta';
+      titleWrap.append(title, meta);
+
+      const badge = document.createElement('span');
+      badge.className = 'badge badge-closed';
+      badge.textContent = 'Checking';
+      head.append(titleWrap, badge);
+      block.append(head);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      block.append(actions);
+
+      container.append(block);
+
+      if (!enabled) {
+        badge.textContent = 'Disabled';
+        meta.textContent = `Key ${item.kid}`;
+        continue;
+      }
+
+      let live;
+      try {
+        live = await api(`/api/requests/${item.id}`, { headers: { authorization: `Bearer ${token}` } });
+      } catch (err) {
+        badge.textContent = err.status === 404 ? 'Expired' : 'Unavailable';
+        meta.textContent = err.status === 404
+          ? `Key ${item.kid} · removed from server`
+          : (err.message || 'Could not refresh');
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'link-button';
+        removeBtn.textContent = 'Remove from list';
+        removeBtn.addEventListener('click', () => {
+          writeSavedRequests(readSavedRequests().filter((r) => r.id !== item.id));
+          renderRequests();
+        });
+        actions.append(removeBtn);
+        continue;
+      }
+
+      const statusName = live.status === 'open' && live.usedFiles >= live.maxFiles ? 'full' : live.status;
+      badge.className = `badge badge-${statusName}`;
+      badge.textContent = statusName.charAt(0).toUpperCase() + statusName.slice(1);
+
+      const timeLeft = live.expires > Date.now() ? `closes in ${countdown(live.expires - Date.now())}` : 'closed';
+      const hasLocalKey = localKeys.some((k) => k.kid === live.kid);
+      meta.textContent = `${live.usedFiles} of ${live.maxFiles} files · ${bytes(live.usedBytes)} / ${bytes(live.maxTotalBytes)} · ${timeLeft} · key ${live.kid}${hasLocalKey ? '' : ' (key not on this device)'}`;
+
+      const track = document.createElement('div');
+      track.className = 'track';
+      track.setAttribute('role', 'progressbar');
+      const pct = Math.min(100, Math.round(Math.max(
+        live.maxFiles ? (live.usedFiles / live.maxFiles) * 100 : 0,
+        live.maxTotalBytes ? (live.usedBytes / live.maxTotalBytes) * 100 : 0,
+      )));
+      track.setAttribute('aria-label', `${live.label || 'Request'} capacity used`);
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', '100');
+      track.setAttribute('aria-valuenow', String(pct));
+      const bar = document.createElement('div');
+      bar.className = 'bar';
+      bar.style.width = `${pct}%`;
+      track.append(bar);
+      block.insertBefore(track, actions);
+      track.style.marginTop = '0.7rem';
+
+      if (live.status === 'open') {
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'ghost btn-sm';
+        closeBtn.textContent = 'Close request';
+        let armed = null;
+        closeBtn.addEventListener('click', async () => {
+          if (!armed) {
+            closeBtn.textContent = 'Confirm close';
+            closeBtn.className = 'danger-outline btn-sm';
+            armed = setTimeout(() => {
+              armed = null;
+              closeBtn.textContent = 'Close request';
+              closeBtn.className = 'ghost btn-sm';
+            }, 4000);
+            return;
+          }
+          clearTimeout(armed);
+          closeBtn.disabled = true;
+          try {
+            await api(`/api/requests/${item.id}/close`, {
+              method: 'POST', headers: { authorization: `Bearer ${token}` },
+            });
+            say('Request closed. Completed files remain until their expiry.', 'ok');
+            await renderRequests();
+          } catch (err) {
+            say(err.message || 'Could not close request', 'error');
+            closeBtn.disabled = false;
+          }
+        });
+        actions.append(closeBtn);
+      } else {
+        const forgetBtn = document.createElement('button');
+        forgetBtn.type = 'button';
+        forgetBtn.className = 'link-button';
+        forgetBtn.textContent = 'Remove from list';
+        forgetBtn.addEventListener('click', () => {
+          writeSavedRequests(readSavedRequests().filter((r) => r.id !== item.id));
+          renderRequests();
+        });
+        actions.append(forgetBtn);
+      }
+
+      if (Array.isArray(live.receipts) && live.receipts.length) {
+        const ul = document.createElement('ul');
+        ul.className = 'receipt-list';
+        for (const r of live.receipts) {
+          const li = document.createElement('li');
+          li.className = 'receipt-row';
+          const info = document.createElement('div');
+          info.className = 'receipt-info';
+          const rid = document.createElement('span');
+          rid.className = 'receipt-id';
+          rid.textContent = r.fileId;
+          const rmeta = document.createElement('span');
+          rmeta.className = 'hint tabular';
+          rmeta.textContent = `${bytes(r.size)} · received ${new Date(r.created).toLocaleString()} · expires in ${countdown(r.expires - Date.now())}`;
+          info.append(rid, rmeta);
+
+          const openLink = document.createElement('a');
+          openLink.className = 'button-link primary btn-sm';
+          openLink.href = `${location.origin}/f/${r.fileId}#${r.sealed}`;
+          openLink.target = '_blank';
+          openLink.rel = 'noopener noreferrer';
+          openLink.textContent = 'Open file';
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'ghost btn-sm';
+          delBtn.textContent = 'Delete';
+          let delArmed = null;
+          delBtn.addEventListener('click', async () => {
+            if (!delArmed) {
+              delBtn.textContent = 'Confirm delete';
+              delBtn.className = 'danger-outline btn-sm';
+              delArmed = setTimeout(() => {
+                delArmed = null;
+                delBtn.textContent = 'Delete';
+                delBtn.className = 'ghost btn-sm';
+              }, 4000);
+              return;
+            }
+            clearTimeout(delArmed);
+            delBtn.disabled = true;
+            try {
+              await api(`/api/requests/${item.id}/files/${r.fileId}`, {
+                method: 'DELETE', headers: { authorization: `Bearer ${token}` },
+              });
+              say('Delivered file deleted.', 'ok');
+              await renderRequests();
+            } catch (err) {
+              say(err.message || 'Could not delete file', 'error');
+              delBtn.disabled = false;
+            }
+          });
+
+          li.append(info, openLink, delBtn);
+          ul.append(li);
+        }
+        block.append(ul);
+      }
+    }
+  };
+
+  $('#req-new-toggle').addEventListener('click', () => {
+    const form = $('#req-form');
+    form.hidden = !form.hidden;
+    if (!form.hidden) $('#req-label').focus();
+  });
+  $('#req-cancel-form').addEventListener('click', () => {
+    $('#req-form').hidden = true;
+  });
+  $('#req-create-key').addEventListener('click', async () => {
+    $('#req-create-key').disabled = true;
+    try {
+      const label = $('#req-label').value.trim() || 'File requests';
+      const created = await keys.createKey(label);
+      await populateKeys();
+      $('#req-key').value = created.kid;
+      say(`Created receiving key “${created.label}” in this browser.`, 'ok');
+    } catch (err) {
+      say(err.message || 'Could not create receiving key', 'error');
+    } finally {
+      $('#req-create-key').disabled = false;
+    }
+  });
+  $('#req-refresh').addEventListener('click', () => { renderRequests(); });
+  $('#req-created-copy').addEventListener('click', () => copy($('#req-created-link'), $('#req-created-copy')));
+
+  $('#req-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!enabled) return;
+    const selectedKid = $('#req-key').value;
+    const rec = localKeys.find((k) => k.kid === selectedKid);
+    if (!rec) {
+      say('Create or select a receiving key first.', 'error');
+      return;
+    }
+    const submit = $('#req-submit');
+    submit.disabled = true;
+    say('Creating request link...');
+    try {
+      const secretBytes = randomBytes(32);
+      const secret = b64urlEncode(secretBytes);
+      const digestBuf = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret)));
+      const secretHash = [...digestBuf].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const ttl = Number($('#req-ttl').value);
+      const maxFiles = Number($('#req-max-files').value);
+      const maxTotalBytes = Number($('#req-max-bytes').value);
+      const downloadLimit = Number($('#req-dl-limit').value);
+      const label = $('#req-label').value.trim();
+
+      const created = await api('/api/requests', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${tokenStore.get()}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          secretHash,
+          kid: rec.kid,
+          label,
+          ttl,
+          fileTtl: ttl,
+          maxFiles,
+          maxTotalBytes,
+          downloadLimit,
+        }),
+      });
+
+      const guestUrl = `${location.origin}/r/${created.id}#${secret}.${rec.text}`;
+      $('#req-created-link').value = guestUrl;
+      $('#req-created-box').hidden = false;
+      $('#req-form').hidden = true;
+      $('#req-label').value = '';
+      rememberRequest({ ...created, created: Date.now() });
+      say('Request link ready — copy and send it before leaving this page.', 'ok');
+      await renderRequests();
+      $('#req-created-link').focus();
+      $('#req-created-link').select();
+    } catch (err) {
+      say(err.message || 'Could not create request', 'error');
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  await populateKeys();
+  await renderRequests();
+  if (enabled && !readSavedRequests().length) {
+    $('#req-form').hidden = false;
+  }
+}
+
+async function requestGuestView(requestId) {
+  show('request-guest');
+  const say = (msg, kind = '') => status($('#guest-status'), msg, kind);
+  const parsed = parseGuestFragment(location.hash);
+  if (!parsed) {
+    $('#guest-loading').hidden = true;
+    say('This request link is incomplete or invalid. Ask the sender to copy the full link including everything after #.', 'error');
+    return;
+  }
+
+  let recipient;
+  try {
+    recipient = await cryptoModule.parseRecipient(parsed.pubkey);
+  } catch (err) {
+    $('#guest-loading').hidden = true;
+    say(err.message || 'This request link has an invalid receiving key.', 'error');
+    return;
+  }
+
+  let info;
+  const loadInfo = async () => {
+    info = await api(`/api/requests/${requestId}/info`, {
+      headers: { 'x-request-secret': parsed.secret },
+    });
+    return info;
+  };
+
+  try {
+    await loadInfo();
+  } catch (err) {
+    $('#guest-loading').hidden = true;
+    say(err.message || 'This file request could not be loaded.', 'error');
+    return;
+  }
+
+  if (info.kid !== recipient.kid) {
+    $('#guest-loading').hidden = true;
+    say('The receiving key in this link does not match the request on the server. Do not upload; ask for a new link.', 'error');
+    return;
+  }
+
+  $('#guest-loading').hidden = true;
+  $('#guest-body').hidden = false;
+
+  if (info.label) {
+    $('#guest-title').textContent = info.label;
+    $('#guest-lead').textContent = 'Select files to encrypt in this browser and deliver securely. No sign-in required.';
+  }
+  $('#guest-kid').textContent = `Sealed to key ${recipient.kid}`;
+
+  const guestFiles = [];
+  const receipts = [];
+  let guestAborter = null;
+
+  const renderState = () => {
+    const filesLeft = Math.max(0, info.maxFiles - info.usedFiles - (info.reservedFiles || 0));
+    const bytesLeft = Math.max(0, info.maxTotalBytes - info.usedBytes - (info.reservedBytes || 0));
+    const pct = Math.min(100, Math.round(Math.max(
+      info.maxFiles ? (info.usedFiles / info.maxFiles) * 100 : 0,
+      info.maxTotalBytes ? (info.usedBytes / info.maxTotalBytes) * 100 : 0,
+    )));
+    $('#guest-files-left').textContent = `${info.usedFiles} of ${info.maxFiles} files used`;
+    $('#guest-bytes-left').textContent = `${bytes(info.usedBytes)} of ${bytes(info.maxTotalBytes)}`;
+    $('#guest-quota-track').setAttribute('aria-valuenow', String(pct));
+    $('#guest-quota-bar').style.width = `${pct}%`;
+    $('#guest-deadline').textContent = info.expires > Date.now()
+      ? `Closes in ${countdown(info.expires - Date.now())}`
+      : 'Closed';
+    $('#guest-file-ttl').textContent = `Files expire ${durationLabel(info.fileTtl)} after upload`;
+
+    const closedMsg = info.status === 'closed'
+      ? 'This request has been closed and is no longer accepting files.'
+      : info.status === 'expired'
+        ? 'This request has expired and is no longer accepting files.'
+        : info.status === 'full' || filesLeft <= 0 || bytesLeft <= 0
+          ? 'This request has reached its upload limit.'
+          : '';
+    $('#guest-closed-banner').hidden = !closedMsg;
+    $('#guest-closed-msg').textContent = closedMsg;
+    $('#guest-compose').hidden = Boolean(closedMsg);
+  };
+
+  const renderGuestPicked = () => {
+    const list = $('#guest-file-list');
+    list.replaceChildren();
+    list.hidden = guestFiles.length === 0;
+    guestFiles.forEach((file, index) => {
+      const li = document.createElement('li');
+      const name = document.createElement('span');
+      name.className = 'file-list-name';
+      name.append(bdi(file.name));
+      const size = document.createElement('span');
+      size.className = 'file-list-size';
+      size.textContent = bytes(file.size);
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'link-button';
+      rm.textContent = 'Remove';
+      rm.addEventListener('click', () => {
+        guestFiles.splice(index, 1);
+        renderGuestPicked();
+      });
+      li.append(name, size, rm);
+      list.append(li);
+    });
+    const label = $('#guest-drop-label');
+    if (!guestFiles.length) {
+      label.textContent = 'Drop files to send securely, or click to choose';
+      $('#guest-drop-size').textContent = '';
+      $('#guest-drop').classList.remove('has-file');
+    } else if (guestFiles.length === 1) {
+      label.replaceChildren(bdi(guestFiles[0].name));
+      $('#guest-drop-size').textContent = bytes(guestFiles[0].size);
+      $('#guest-drop').classList.add('has-file');
+    } else {
+      label.textContent = `${guestFiles.length} files queued`;
+      $('#guest-drop-size').textContent = `${bytes(totalSize(guestFiles))} total`;
+      $('#guest-drop').classList.add('has-file');
+    }
+    $('#guest-send').disabled = guestFiles.length === 0;
+  };
+
+  const renderReceipts = () => {
+    const ul = $('#guest-receipts');
+    ul.replaceChildren();
+    $('#guest-receipts-wrap').hidden = receipts.length === 0;
+    for (const r of receipts) {
+      const li = document.createElement('li');
+      const name = document.createElement('span');
+      name.className = 'file-list-name';
+      name.append(bdi(r.name));
+      const meta = document.createElement('span');
+      meta.className = 'recent-time';
+      meta.textContent = r.ok
+        ? `Sent · ${bytes(r.size)} · expires in ${countdown(r.expires - Date.now())}`
+        : `Failed — ${r.error}`;
+      li.append(name, meta);
+      if (!r.ok) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'ghost btn-sm';
+        retry.textContent = 'Retry';
+        retry.addEventListener('click', () => {
+          receipts.splice(receipts.indexOf(r), 1);
+          guestFiles.push(r.file);
+          renderReceipts();
+          renderGuestPicked();
+        });
+        li.append(retry);
+      }
+      ul.append(li);
+    }
+  };
+
+  const pickGuestFiles = (incoming) => {
+    const list = Array.from(incoming || []);
+    const filesLeft = Math.max(0, info.maxFiles - info.usedFiles - (info.reservedFiles || 0) - guestFiles.length);
+    const bytesLeft = Math.max(0, info.maxTotalBytes - info.usedBytes - (info.reservedBytes || 0) - totalSize(guestFiles));
+    let skipped = 0;
+    let remainingSlots = filesLeft;
+    let remainingBytes = bytesLeft;
+    for (const f of list) {
+      const cipherEst = f.size + Math.max(1, Math.ceil(f.size / CHUNK)) * TAG;
+      if (remainingSlots <= 0 || cipherEst > remainingBytes || cipherEst > info.maxFileBytes) {
+        skipped += 1;
+        continue;
+      }
+      guestFiles.push(f);
+      remainingSlots -= 1;
+      remainingBytes -= cipherEst;
+    }
+    if (skipped) say(`${skipped} file${skipped === 1 ? '' : 's'} skipped because of the remaining request allowance.`, 'error');
+    else say('');
+    renderGuestPicked();
+  };
+
+  const drop = $('#guest-drop');
+  const fileInput = $('#guest-file');
+  drop.addEventListener('click', () => fileInput.click());
+  drop.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }
+  });
+  fileInput.addEventListener('change', () => { pickGuestFiles(fileInput.files); fileInput.value = ''; });
+  for (const type of ['dragenter', 'dragover']) {
+    drop.addEventListener(type, (e) => { e.preventDefault(); drop.classList.add('over'); });
+  }
+  for (const type of ['dragleave', 'drop']) {
+    drop.addEventListener(type, (e) => { e.preventDefault(); drop.classList.remove('over'); });
+  }
+  drop.addEventListener('drop', (e) => pickGuestFiles(e.dataTransfer.files));
+
+  $('#guest-cancel').addEventListener('click', () => {
+    if (!guestAborter || $('#guest-cancel').disabled) return;
+    guestAborter.abort();
+    $('#guest-cancel').disabled = true;
+    say('Cancelling...');
+  });
+
+  $('#guest-send').addEventListener('click', async () => {
+    if (!guestFiles.length || guestAborter) return;
+    const queue = [...guestFiles];
+    guestFiles.length = 0;
+    renderGuestPicked();
+
+    guestAborter = new AbortController();
+    const signal = guestAborter.signal;
+    const bar = $('#guest-progress-bar');
+    $('#guest-send').hidden = true;
+    $('#guest-cancel').hidden = false;
+    $('#guest-cancel').disabled = false;
+    $('#guest-progress').hidden = false;
+    $('#guest-drop').setAttribute('aria-disabled', 'true');
+    let sentCount = 0;
+
+    try {
+      for (let i = 0; i < queue.length; i += 1) {
+        if (signal.aborted) break;
+        const file = queue[i];
+        setProgress(bar, 0, `0% · file ${i + 1}/${queue.length}`);
+        say(`Encrypting and sending ${isolate(file.name)}...`);
+        try {
+          const { receipt } = await uploadFile(file, {
+            requestAuth: { requestId, secret: parsed.secret, kid: recipient.kid },
+            recipient,
+            signal,
+            onProgress: (sent, total) => {
+              setProgress(bar, (sent / total) * 100, `${Math.round((sent / total) * 100)}% · file ${i + 1}/${queue.length}`);
+            },
+            onBeforeComplete: () => { $('#guest-cancel').disabled = true; },
+          });
+          $('#guest-cancel').disabled = false;
+          receipts.unshift({ ok: true, name: file.name, size: receipt.size, expires: receipt.expires, file });
+          sentCount += 1;
+        } catch (err) {
+          $('#guest-cancel').disabled = false;
+          if (signal.aborted) break;
+          receipts.unshift({ ok: false, name: file.name, size: file.size, error: err.message || 'upload failed', file });
+        }
+        renderReceipts();
+      }
+      await loadInfo().catch(() => {});
+      renderState();
+      if (signal.aborted) say('Upload cancelled.');
+      else if (sentCount === queue.length) say(`${sentCount} file${sentCount === 1 ? '' : 's'} encrypted and sent.`, 'ok');
+      else say(`${sentCount} of ${queue.length} sent. Use Retry for any failed files.`, 'error');
+    } finally {
+      guestAborter = null;
+      $('#guest-progress').hidden = true;
+      $('#guest-cancel').hidden = true;
+      $('#guest-send').hidden = false;
+      $('#guest-drop').removeAttribute('aria-disabled');
+    }
+  });
+
+  renderState();
 }
 
 const copyTimers = new WeakMap();
@@ -1663,25 +2337,30 @@ async function main() {
   // Branding and the size limit are not needed to start: fetch them alongside
   // the view's own first request instead of in front of it.
   const configReady = loadConfig();
-  const match = location.pathname.match(/^\/f\/([A-Za-z0-9]{16,32})\/?$/);
-  if (match) return fileView(match[1]);
+  const fileMatch = location.pathname.match(/^\/f\/([A-Za-z0-9]{16,32})\/?$/);
+  if (fileMatch) return fileView(fileMatch[1]);
+  const reqMatch = location.pathname.match(/^\/r\/([A-Za-z0-9]{16,32})\/?$/);
+  if (reqMatch) return requestGuestView(reqMatch[1]);
   if (/^\/keys\/?$/.test(location.pathname)) return keysView();
 
-  // Recipients never see the gate; only the owner's own device does.
+  const onRequests = /^\/requests\/?$/.test(location.pathname);
+  const nextView = onRequests ? requestsView : uploadView;
+
+  // Recipients and guest uploaders never see the gate; only the owner's own device does.
   const token = tokenStore.get();
   if (token) {
     const remember = tokenStore.remembered();
     try {
       await unlockGate(token, remember);
-      return uploadView(configReady);
+      return nextView(configReady);
     } catch (err) {
       // Only the server saying "wrong token" makes it stale. Offline, a rate
       // limit or an outage must not sign the owner out.
       if (err.status === 401) tokenStore.clear();
-      else return gateView(configReady, { token, remember, error: err });
+      else return gateView(configReady, { token, remember, error: err }, nextView);
     }
   }
-  gateView(configReady);
+  gateView(configReady, null, nextView);
 }
 
 main();

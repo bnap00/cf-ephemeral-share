@@ -12,219 +12,493 @@
 <link rel="stylesheet" href="/style.css">
 <link rel="modulepreload" href="/crypto.js">
 <link rel="modulepreload" href="/upload.js">
-<meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#131313" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f4f5f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1110" media="(prefers-color-scheme: dark)">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="ephemeral">
 </head>
 <body>
-<main>
-  <header>
+<div class="shell">
+  <aside class="rail">
     <div class="brand-lockup">
-      <img id="brand-logo" class="brand-logo" alt="" hidden>
-      <div>
+      <img id="brand-logo" class="brand-logo" width="36" height="36" alt="" hidden>
+      <span id="brand-mark-fallback" class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="11" width="16" height="9" rx="2"/>
+          <path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+        </svg>
+      </span>
+      <div class="brand-copy">
         <h1 id="brand-name">ephemeral</h1>
         <p id="brand-tagline" class="tagline">Encrypted in your browser. Gone when it expires.</p>
       </div>
     </div>
-  </header>
 
-  <!-- owner gate -->
-  <section data-view="gate" hidden>
-    <div class="card">
-      <h2>Locked</h2>
-      <p class="hint">Uploading is limited to whoever holds this instance's upload token. Anyone you send a link to can still open it without one.</p>
-      <div class="linkbox">
-        <label for="gate-token" class="visually-hidden">Upload token</label>
-        <input type="password" id="gate-token" autocomplete="current-password" placeholder="upload token" spellcheck="false">
-        <button id="gate-unlock" class="primary">Unlock</button>
+    <nav id="app-nav" class="nav" aria-label="Workspace" hidden>
+      <a href="/" id="nav-send" class="nav-link">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 16V4"/>
+          <path d="m7 9 5-5 5 5"/>
+          <path d="M5 20h14"/>
+        </svg>
+        <span>Send</span>
+      </a>
+      <a href="/requests" id="nav-requests" class="nav-link">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <path d="m7 10 5 5 5-5"/>
+          <path d="M12 15V3"/>
+        </svg>
+        <span>Requests</span>
+      </a>
+      <a href="/keys" id="nav-keys" class="nav-link">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="15" r="4"/>
+          <path d="m10.85 12.15 8.65-8.65"/>
+          <path d="m16 7 3 3"/>
+          <path d="m18.5 4.5 2 2"/>
+        </svg>
+        <span>Keys</span>
+      </a>
+    </nav>
+
+    <div class="rail-context" id="rail-context">
+      <div class="trust-list" id="trust-default">
+        <p class="trust-item">AES-256-GCM runs inside this browser before upload.</p>
+        <p class="trust-item">URL keys after <code>#</code> never reach the server.</p>
       </div>
-      <label class="checkline">
-        <input type="checkbox" id="gate-remember"> <span>Remember on this device</span>
-      </label>
-    </div>
-    <p class="hint">Want an agent to send you secrets? <a href="/keys">Set up a receiving key</a> &mdash; no upload token needed.</p>
-    <p id="gate-status" class="status" role="status" aria-live="polite"></p>
-  </section>
-
-  <!-- upload -->
-  <section data-view="upload" hidden>
-    <!-- made inert while an upload runs, so the selection cannot change under it -->
-    <div id="compose">
-    <div class="modes" role="tablist" aria-label="What to share">
-      <button type="button" id="mode-files" class="mode is-on" role="tab" aria-selected="true" aria-controls="files-pane">Files</button>
-      <button type="button" id="mode-text" class="mode" role="tab" aria-selected="false" aria-controls="text-pane" tabindex="-1">Text</button>
-    </div>
-
-    <div id="files-pane" role="tabpanel" aria-labelledby="mode-files">
-      <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose files">
-        <input type="file" id="file" multiple hidden>
-        <span id="drop-label">Drop one or more files, or click to choose</span>
-        <span id="drop-size" class="hint"></span>
+      <div class="trust-list" id="trust-request" hidden>
+        <p class="trust-title">File request</p>
+        <p class="trust-item">No account or upload token needed.</p>
+        <p class="trust-item">Files are encrypted to the requester's public key before leaving your device.</p>
       </div>
-      <ul id="file-list" class="file-list" hidden></ul>
-    </div>
-
-    <div id="text-pane" role="tabpanel" aria-labelledby="mode-text" hidden>
-      <label for="text" class="visually-hidden">Text to share</label>
-      <textarea id="text" rows="9" spellcheck="false" autocomplete="off" autocapitalize="off"
-        autocorrect="off" placeholder="Paste an .env, an API key, a note - anything text."></textarea>
-      <div class="textbar">
-        <label>
-          <span>Name</span>
-          <input id="text-name" placeholder="note.txt" spellcheck="false" autocomplete="off" autocapitalize="off">
-        </label>
-        <span id="text-size" class="hint"></span>
+      <div class="trust-list" id="trust-file" hidden>
+        <p class="trust-title">Encrypted share</p>
+        <p class="trust-item">Ciphertext is verified and decrypted locally in this browser.</p>
+        <p class="trust-item">Filenames and contents are never readable by the server.</p>
       </div>
     </div>
+  </aside>
 
-    <div class="options">
-      <label>
-        <span>Expires</span>
-        <select id="ttl">
-          <option value="600">10 minutes</option>
-          <option value="3600">1 hour</option>
-          <option value="86400" selected>1 day</option>
-          <option value="604800">7 days</option>
-          <option value="2592000">30 days</option>
-        </select>
-      </label>
-      <label>
-        <span>Downloads</span>
-        <select id="limit">
-          <option value="1">1 (burn after read)</option>
-          <option value="5">5</option>
-          <option value="25">25</option>
-          <option value="0" selected>unlimited</option>
-        </select>
-      </label>
-      <label class="wide">
-        <span>Password <em>optional second factor, shared separately</em></span>
-        <span class="linkbox">
-          <input type="text" id="password" autocomplete="off" placeholder="none" spellcheck="false">
-          <button id="generate" class="ghost" type="button">generate</button>
-        </span>
-      </label>
-    </div>
-    </div>
-
-    <div class="actions">
-      <button id="send" class="primary" disabled>Encrypt &amp; upload</button>
-      <button id="cancel" class="ghost" hidden>Cancel</button>
-      <span id="limit-note" class="hint"></span>
-    </div>
-
-    <div id="progress" class="progress" hidden>
-      <div class="track" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progress-bar" class="bar"></div></div>
-      <span id="progress-text" class="hint">0%</span>
-    </div>
-    <p id="upload-status" class="status" role="status" aria-live="polite"></p>
-
-    <div id="recent-wrap" hidden>
-      <h2>Your recent links</h2>
-      <ul id="recent" class="recent"></ul>
-      <p class="hint">Names and delete tokens are stored in this browser so you can delete early. The keys are not kept &mdash; only the links you copied can open these files.</p>
-    </div>
-
-    <div class="actions lock-row">
-      <a href="/keys" class="hint">receiving keys</a>
-      <button id="lock" type="button" class="link-button">forget upload token on this device</button>
-      <span id="lock-choice" class="lock-choice" hidden>
-        <span class="hint">Forget</span>
-        <button id="lock-token" type="button" class="ghost">token only</button>
-        <button id="lock-all" type="button" class="ghost">token and recent links</button>
-        <button id="lock-keep" type="button" class="link-button">keep everything</button>
-      </span>
-    </div>
-  </section>
-
-  <!-- result -->
-  <section data-view="result" hidden>
-    <h2>Ready</h2>
-    <label class="field">
-      <span>Link</span>
-      <span class="linkbox">
-        <input id="link" readonly spellcheck="false">
-        <button id="copy" class="ghost">copy</button>
-      </span>
-    </label>
-    <label class="field" id="result-password" hidden>
-      <span>Password &mdash; send this separately</span>
-      <span class="linkbox">
-        <input id="password-out" readonly spellcheck="false">
-        <button id="copy-password" class="ghost">copy</button>
-      </span>
-    </label>
-    <p id="result-note" class="hint"></p>
-    <p class="hint">The part after <code>#</code> is the decryption key. It never reaches the server, so send the link over a channel you trust.</p>
-    <div class="actions"><button id="again" class="ghost">Share another</button></div>
-  </section>
-
-  <!-- receiving keys: for links sealed by an agent to this browser -->
-  <section data-view="keys" hidden>
-    <h2>Receive from agents</h2>
-    <p class="hint">A receiving key lets an AI agent or a script send you a secret or a file that only this browser can open. The agent gets the public half. The private half is created here, cannot be exported, and never leaves this browser &mdash; so the link the agent hands you is useless to the agent, its logs, or anyone who reads the transcript.</p>
-    <div class="linkbox">
-      <label for="key-label" class="visually-hidden">Label</label>
-      <input id="key-label" placeholder="label, e.g. work laptop" spellcheck="false" autocomplete="off" maxlength="60">
-      <button id="key-create" class="primary" type="button">Create receiving key</button>
-    </div>
-    <p id="keys-status" class="status" role="status" aria-live="polite"></p>
-    <p id="key-empty" class="hint">No receiving keys in this browser yet.</p>
-    <ul id="key-list" class="recent keys"></ul>
-    <p class="hint">Open sealed links in this same browser profile. Clearing this site's data deletes its keys, and links sealed only to a deleted key can never be opened. Create one key per device you want to receive on.</p>
-  </section>
-
-  <!-- download -->
-  <section data-view="file" hidden>
-    <div id="file-card" class="card" hidden>
-      <p id="file-name" class="filename">encrypted file</p>
-      <p id="sealed-note" class="hint" hidden></p>
-      <dl class="facts">
-        <div><dt>Size</dt><dd id="file-size">&mdash;</dd></div>
-        <div><dt>Expires in</dt><dd id="file-expiry">&mdash;</dd></div>
-        <div><dt>Downloads</dt><dd id="file-remaining">&mdash;</dd></div>
-      </dl>
-
-      <div id="unlock-row" class="linkbox" hidden>
-        <label for="unlock-password" class="visually-hidden">Password</label>
-        <input type="password" id="unlock-password" placeholder="password" autocomplete="off">
-        <button id="unlock" class="primary">Unlock</button>
-      </div>
-
-      <div class="actions">
-        <button id="get" class="primary" hidden>Download &amp; decrypt</button>
-      </div>
-      <p id="burn-note" class="hint" hidden></p>
-
-      <div id="note-wrap" hidden>
-        <pre id="note-text" class="note"></pre>
-        <div class="actions">
-          <button id="note-copy" class="primary">Copy</button>
-          <button id="note-save" class="ghost">Save as file</button>
+  <div class="stage">
+    <main class="sheet">
+      <!-- owner gate -->
+      <section data-view="gate" hidden>
+        <div class="view-head">
+          <h2>Unlock workspace</h2>
+          <p class="lead">Sending links and creating file requests requires this instance's upload token. Anyone you send a link to opens it without one.</p>
         </div>
-      </div>
 
-      <div id="bundle-list-wrap" hidden>
-        <ul id="bundle-list" class="recent"></ul>
-        <div class="actions"><button id="bundle-download-all" class="primary">Download all</button></div>
-      </div>
+        <div class="field-group">
+          <label for="gate-token" class="field-label">Upload token</label>
+          <div class="linkbox">
+            <input type="password" id="gate-token" autocomplete="current-password" placeholder="Enter upload token" spellcheck="false">
+            <button id="gate-unlock" class="primary" type="button">Unlock</button>
+          </div>
+          <label class="checkline">
+            <input type="checkbox" id="gate-remember">
+            <span>Remember on this device</span>
+          </label>
+        </div>
 
-      <div id="file-progress" class="progress" hidden>
-        <div class="track" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="file-progress-bar" class="bar"></div></div>
-        <span id="file-progress-text" class="hint">0%</span>
-      </div>
-    </div>
-    <p id="file-status" class="status" role="status" aria-live="polite"></p>
-    <p id="sealed-help" class="hint" hidden>Receiving keys live in the browser that created them. <a href="/keys">See the keys in this browser</a>.</p>
-  </section>
+        <p id="gate-status" class="status" role="status" aria-live="polite"></p>
 
-  <footer>
-    <p id="brand-footer" class="hint">AES-256-GCM in the browser &middot; the server stores ciphertext and cannot read the name or the contents</p>
-  </footer>
-</main>
+        <div class="rule-section">
+          <p class="hint">Expecting an agent or script to send you secrets? <a href="/keys">Set up a receiving key</a> without an upload token.</p>
+        </div>
+      </section>
+
+      <!-- upload -->
+      <section data-view="upload" hidden>
+        <div class="view-head view-head-row">
+          <h2>Send securely</h2>
+          <div class="modes" role="tablist" aria-label="What to share">
+            <button type="button" id="mode-files" class="mode is-on" role="tab" aria-selected="true" aria-controls="files-pane">Files</button>
+            <button type="button" id="mode-text" class="mode" role="tab" aria-selected="false" aria-controls="text-pane" tabindex="-1">Text</button>
+          </div>
+        </div>
+
+        <div id="compose-envelope" class="envelope-strip" aria-live="polite">
+          <span class="envelope-item">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="11" width="16" height="9" rx="2"/>
+              <path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+            </svg>
+            <span id="env-cipher">AES-256-GCM</span>
+          </span>
+          <span id="env-ttl" class="envelope-item">Expires in 1 day</span>
+          <span id="env-limit" class="envelope-item">Unlimited reads</span>
+          <span id="env-pw" class="envelope-item" hidden>Password protected</span>
+        </div>
+
+        <!-- made inert while an upload runs, so the selection cannot change under it -->
+        <div id="compose">
+          <div id="files-pane" role="tabpanel" aria-labelledby="mode-files">
+            <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose files">
+              <input type="file" id="file" multiple hidden>
+              <svg class="drop-icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <path d="m17 8-5-5-5 5"/>
+                <path d="M12 3v12"/>
+              </svg>
+              <span id="drop-label" class="drop-label">Drop one or more files, or click to choose</span>
+              <span id="drop-size" class="hint"></span>
+            </div>
+            <ul id="file-list" class="row-list" hidden></ul>
+          </div>
+
+          <div id="text-pane" role="tabpanel" aria-labelledby="mode-text" hidden>
+            <label for="text" class="visually-hidden">Text to share</label>
+            <textarea id="text" rows="9" spellcheck="false" autocomplete="off" autocapitalize="off"
+              autocorrect="off" placeholder="Paste an .env file, API key, connection string, or short note."></textarea>
+            <div class="textbar">
+              <label class="inline-field">
+                <span>Name</span>
+                <input id="text-name" placeholder="note.txt" spellcheck="false" autocomplete="off" autocapitalize="off">
+              </label>
+              <span id="text-size" class="hint tabular"></span>
+            </div>
+          </div>
+
+          <div class="options">
+            <label class="field-cell">
+              <span>Expires</span>
+              <select id="ttl">
+                <option value="600">10 minutes</option>
+                <option value="3600">1 hour</option>
+                <option value="86400" selected>1 day</option>
+                <option value="604800">7 days</option>
+                <option value="2592000">30 days</option>
+              </select>
+            </label>
+            <label class="field-cell">
+              <span>Downloads</span>
+              <select id="limit">
+                <option value="1">1 (burn after read)</option>
+                <option value="5">5</option>
+                <option value="25">25</option>
+                <option value="0" selected>unlimited</option>
+              </select>
+            </label>
+            <label class="field-cell wide">
+              <span>Password (optional second factor, sent separately)</span>
+              <span class="linkbox">
+                <input type="text" id="password" autocomplete="off" placeholder="none" spellcheck="false">
+                <button id="generate" class="ghost" type="button">Generate</button>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="send" class="primary" type="button" disabled>Encrypt &amp; upload</button>
+          <button id="cancel" class="ghost" type="button" hidden>Cancel</button>
+          <span id="limit-note" class="hint tabular"></span>
+        </div>
+
+        <div id="progress" class="progress" hidden>
+          <div class="track" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progress-bar" class="bar"></div></div>
+          <span id="progress-text" class="hint progress-text">0%</span>
+        </div>
+        <p id="upload-status" class="status" role="status" aria-live="polite"></p>
+
+        <div id="recent-wrap" class="rule-section" hidden>
+          <div class="section-head">
+            <h3>Your recent links</h3>
+          </div>
+          <ul id="recent" class="row-list"></ul>
+          <p class="hint">Names and delete tokens stay in this browser so you can revoke early. Decryption keys are not kept.</p>
+        </div>
+
+        <div class="rule-section lock-row">
+          <button id="lock" type="button" class="link-button">Forget upload token on this device</button>
+          <span id="lock-choice" class="lock-choice" hidden>
+            <span class="hint">Forget</span>
+            <button id="lock-token" type="button" class="ghost btn-sm">Token only</button>
+            <button id="lock-all" type="button" class="ghost btn-sm">Token and recent links</button>
+            <button id="lock-keep" type="button" class="link-button">Keep everything</button>
+          </span>
+        </div>
+      </section>
+
+      <!-- result -->
+      <section data-view="result" hidden>
+        <div class="view-head">
+          <h2>Ready to share</h2>
+          <p id="result-note" class="lead"></p>
+        </div>
+
+        <label class="field">
+          <span>Share link</span>
+          <span class="linkbox">
+            <input id="link" readonly spellcheck="false">
+            <button id="copy" class="primary" type="button">Copy</button>
+          </span>
+        </label>
+
+        <label class="field" id="result-password" hidden>
+          <span>Password (send over a separate channel)</span>
+          <span class="linkbox">
+            <input id="password-out" readonly spellcheck="false">
+            <button id="copy-password" class="ghost" type="button">Copy</button>
+          </span>
+        </label>
+
+        <div class="banner banner-info">
+          <p>The key after <code>#</code> never reaches the server. Anyone who gets the full link can decrypt the contents until it expires or runs out of reads.</p>
+        </div>
+
+        <div class="actions">
+          <button id="again" class="ghost" type="button">Share another</button>
+          <a href="/requests" class="button-link ghost">Request files instead</a>
+        </div>
+      </section>
+
+      <!-- owner file requests -->
+      <section data-view="requests" hidden>
+        <div class="view-head view-head-row">
+          <div>
+            <h2>File requests</h2>
+            <p class="lead">Send one upload-only link. Files encrypt to your receiving key and arrive here.</p>
+          </div>
+          <button id="req-new-toggle" class="primary" type="button">New request</button>
+        </div>
+
+        <div id="req-disabled-banner" class="banner banner-warn" hidden>
+          <p>File requests are disabled on this instance. Enable the <code>REQUESTS</code> Durable Object binding in <code>wrangler.toml</code> and redeploy to activate them. Regular sharing continues to work.</p>
+        </div>
+
+        <div id="req-created-box" class="banner banner-ok" hidden>
+          <p class="banner-title">Request link created</p>
+          <p>Copy and send this link now. For security, the upload secret is never stored and cannot be shown again.</p>
+          <div class="linkbox">
+            <input id="req-created-link" readonly spellcheck="false" aria-label="File request link">
+            <button id="req-created-copy" class="primary" type="button">Copy link</button>
+          </div>
+        </div>
+
+        <form id="req-form" class="rule-section" hidden>
+          <h3>Create a file request</h3>
+          <div class="options">
+            <label class="field-cell wide">
+              <span>Label (shown to the sender)</span>
+              <input id="req-label" type="text" maxlength="80" placeholder="e.g. Tax receipts or design assets" autocomplete="off">
+            </label>
+            <label class="field-cell wide">
+              <span>Receiving key (decrypts incoming files in this browser)</span>
+              <span class="linkbox">
+                <select id="req-key"></select>
+                <button id="req-create-key" class="ghost" type="button">Create key</button>
+              </span>
+            </label>
+            <label class="field-cell">
+              <span>Link expires</span>
+              <select id="req-ttl">
+                <option value="3600">1 hour</option>
+                <option value="86400" selected>24 hours</option>
+                <option value="604800">7 days</option>
+                <option value="2592000">30 days</option>
+              </select>
+            </label>
+            <label class="field-cell">
+              <span>Max files</span>
+              <select id="req-max-files">
+                <option value="1">1 file</option>
+                <option value="5" selected>5 files</option>
+                <option value="10">10 files</option>
+                <option value="25">25 files</option>
+              </select>
+            </label>
+            <label class="field-cell">
+              <span>Total encrypted size</span>
+              <select id="req-max-bytes">
+                <option value="104857600">100 MB</option>
+                <option value="524288000" selected>500 MB</option>
+                <option value="2147483648">2 GB</option>
+                <option value="5368709120">5 GB</option>
+              </select>
+            </label>
+            <label class="field-cell">
+              <span>File read limit</span>
+              <select id="req-dl-limit">
+                <option value="0" selected>Unlimited</option>
+                <option value="1">1 (burn after read)</option>
+                <option value="5">5</option>
+              </select>
+            </label>
+          </div>
+          <p class="hint">Clearing this browser's site data deletes the private key and permanently locks deliveries sealed to it.</p>
+          <div class="actions">
+            <button id="req-submit" class="primary" type="submit">Create request link</button>
+            <button id="req-cancel-form" class="ghost" type="button">Cancel</button>
+          </div>
+        </form>
+
+        <p id="req-status" class="status" role="status" aria-live="polite"></p>
+
+        <div class="rule-section">
+          <div class="section-head">
+            <h3>Your requests</h3>
+            <button id="req-refresh" class="ghost btn-sm" type="button">Refresh</button>
+          </div>
+          <p id="req-empty" class="empty-note">No file requests saved in this browser yet. Create one above to share an upload link.</p>
+          <div id="req-list" class="request-list"></div>
+        </div>
+      </section>
+
+      <!-- guest file request (/r/<id>#<secret>.<pubkey>) -->
+      <section data-view="request-guest" hidden>
+        <div class="view-head">
+          <h2 id="guest-title">Upload requested files</h2>
+          <p id="guest-lead" class="lead">Select files to encrypt in this browser and deliver securely. No sign-in required.</p>
+        </div>
+
+        <div id="guest-loading" class="hint">Checking request details...</div>
+
+        <div id="guest-body" hidden>
+          <div class="envelope-strip" id="guest-envelope">
+            <span class="envelope-item">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="11" width="16" height="9" rx="2"/>
+                <path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+              </svg>
+              <span id="guest-kid">Sealed to recipient key</span>
+            </span>
+            <span id="guest-deadline" class="envelope-item tabular"></span>
+            <span id="guest-file-ttl" class="envelope-item tabular"></span>
+          </div>
+
+          <div class="quota-block">
+            <div class="quota-labels">
+              <span id="guest-files-left" class="tabular"></span>
+              <span id="guest-bytes-left" class="tabular"></span>
+            </div>
+            <div class="track" role="progressbar" id="guest-quota-track" aria-label="Request capacity used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="guest-quota-bar" class="bar"></div>
+            </div>
+          </div>
+
+          <div id="guest-closed-banner" class="banner banner-warn" hidden>
+            <p id="guest-closed-msg"></p>
+          </div>
+
+          <div id="guest-compose">
+            <div id="guest-drop" class="drop" tabindex="0" role="button" aria-label="Choose files to upload">
+              <input type="file" id="guest-file" multiple hidden>
+              <svg class="drop-icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <path d="m17 8-5-5-5 5"/>
+                <path d="M12 3v12"/>
+              </svg>
+              <span id="guest-drop-label" class="drop-label">Drop files to send securely, or click to choose</span>
+              <span id="guest-drop-size" class="hint"></span>
+            </div>
+            <ul id="guest-file-list" class="row-list" hidden></ul>
+
+            <div class="actions">
+              <button id="guest-send" class="primary" type="button" disabled>Encrypt &amp; send</button>
+              <button id="guest-cancel" class="ghost" type="button" hidden>Cancel</button>
+            </div>
+          </div>
+
+          <div id="guest-progress" class="progress" hidden>
+            <div class="track" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="guest-progress-bar" class="bar"></div></div>
+            <span id="guest-progress-text" class="hint progress-text">0%</span>
+          </div>
+
+          <div id="guest-receipts-wrap" class="rule-section" hidden>
+            <h3>Sent in this session</h3>
+            <ul id="guest-receipts" class="row-list"></ul>
+            <p class="hint">For privacy, prior uploads from other sessions are never shown here.</p>
+          </div>
+        </div>
+
+        <p id="guest-status" class="status" role="status" aria-live="polite"></p>
+      </section>
+
+      <!-- receiving keys -->
+      <section data-view="keys" hidden>
+        <div class="view-head">
+          <h2>Receiving keys</h2>
+          <p class="lead">A receiving key lets an agent, script, or file request send encrypted files that only this browser can open.</p>
+        </div>
+
+        <div class="field-group">
+          <label for="key-label" class="field-label">New key label</label>
+          <div class="linkbox">
+            <input id="key-label" placeholder="e.g. Work laptop" spellcheck="false" autocomplete="off" maxlength="60">
+            <button id="key-create" class="primary" type="button">Create receiving key</button>
+          </div>
+        </div>
+
+        <p id="keys-status" class="status" role="status" aria-live="polite"></p>
+
+        <div class="rule-section">
+          <p id="key-empty" class="empty-note">No receiving keys in this browser yet. Create one above to receive sealed links or create file requests.</p>
+          <ul id="key-list" class="row-list keys"></ul>
+          <p class="hint">Private keys are non-extractable inside this browser profile. Clearing site data permanently removes them.</p>
+        </div>
+      </section>
+
+      <!-- download -->
+      <section data-view="file" hidden>
+        <div id="file-card" hidden>
+          <div class="view-head">
+            <h2 id="file-name" class="filename">encrypted file</h2>
+            <p id="sealed-note" class="banner banner-info banner-compact" hidden></p>
+          </div>
+
+          <dl class="facts">
+            <div><dt>Size</dt><dd id="file-size">&mdash;</dd></div>
+            <div><dt>Expires in</dt><dd id="file-expiry">&mdash;</dd></div>
+            <div><dt>Downloads</dt><dd id="file-remaining">&mdash;</dd></div>
+          </dl>
+
+          <div id="unlock-row" class="field-group" hidden>
+            <label for="unlock-password" class="field-label">Password required</label>
+            <div class="linkbox">
+              <input type="password" id="unlock-password" placeholder="Enter password" autocomplete="off">
+              <button id="unlock" class="primary" type="button">Unlock</button>
+            </div>
+          </div>
+
+          <p id="burn-note" class="banner banner-warn banner-compact" hidden></p>
+
+          <div class="actions">
+            <button id="get" class="primary" type="button" hidden>Download &amp; decrypt</button>
+          </div>
+
+          <div id="note-wrap" hidden>
+            <pre id="note-text" class="note"></pre>
+            <div class="actions">
+              <button id="note-copy" class="primary" type="button">Copy</button>
+              <button id="note-save" class="ghost" type="button">Save as file</button>
+            </div>
+          </div>
+
+          <div id="bundle-list-wrap" class="rule-section" hidden>
+            <ul id="bundle-list" class="row-list"></ul>
+            <div class="actions"><button id="bundle-download-all" class="primary" type="button">Download all</button></div>
+          </div>
+
+          <div id="file-progress" class="progress" hidden>
+            <div class="track" role="progressbar" aria-label="Download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="file-progress-bar" class="bar"></div></div>
+            <span id="file-progress-text" class="hint progress-text">0%</span>
+          </div>
+        </div>
+
+        <p id="file-status" class="status" role="status" aria-live="polite"></p>
+        <p id="sealed-help" class="hint" hidden>Receiving keys live in the browser that created them. <a href="/keys">See keys in this browser</a>.</p>
+      </section>
+    </main>
+
+    <footer id="site-footer">
+      <p id="brand-footer" class="hint">AES-256-GCM in the browser · the server stores ciphertext and cannot read the name or the contents</p>
+    </footer>
+  </div>
+</div>
 <script type="module" src="/app.js"></script>
 </body>
 </html>
