@@ -27,6 +27,7 @@
   --radius-well: 8px;
   --radius-sheet: 10px;
   --shadow-sheet: 0 1px 2px rgba(20, 24, 23, 0.04);
+  --shadow-tab: 0 1px 2px rgba(20, 24, 23, 0.08);
 
   --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -58,6 +59,7 @@
     --error-soft: #2e1815;
 
     --shadow-sheet: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-tab: 0 1px 2px rgba(0, 0, 0, 0.35);
   }
 }
 
@@ -76,11 +78,13 @@
 
 html {
   overscroll-behavior-y: contain;
+  overflow-x: clip;
   color-scheme: light dark;
 }
 
 body {
   margin: 0;
+  overflow-x: clip;
   min-height: 100svh;
   padding:
     calc(1.5rem + env(safe-area-inset-top))
@@ -166,6 +170,7 @@ h1 {
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.15;
+  text-wrap: balance;
 }
 
 .tagline {
@@ -312,6 +317,7 @@ h2 {
   font-weight: 650;
   letter-spacing: -0.02em;
   line-height: 1.25;
+  text-wrap: balance;
 }
 
 h3 {
@@ -486,8 +492,8 @@ code { font-family: var(--mono); font-size: 0.86em; }
 
 .modes {
   display: inline-flex;
-  padding: 3px;
-  gap: 2px;
+  padding: 4px;
+  gap: 4px;
   border-radius: var(--radius-control);
   background: var(--well);
   border: 1px solid var(--line);
@@ -512,7 +518,7 @@ code { font-family: var(--mono); font-size: 0.86em; }
 .mode.is-on {
   background: var(--panel);
   color: var(--ink);
-  box-shadow: 0 1px 2px rgba(20, 24, 23, 0.08);
+  box-shadow: var(--shadow-tab);
 }
 
 .mode:focus-visible {
@@ -953,6 +959,11 @@ button:focus-visible, .button-link:focus-visible {
   justify-content: space-between;
   gap: 0.75rem;
   flex-wrap: wrap;
+}
+
+.request-head > div:first-child {
+  flex: 1 1 14rem;
+  min-width: 0;
 }
 
 .request-head-actions {
