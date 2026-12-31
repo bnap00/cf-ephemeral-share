@@ -246,7 +246,7 @@ export async function uploadFile(file, opts = {}) {
         sealed: sealedKey,
         ...(auth && typeof box.auth === 'string' ? { auth: box.auth } : {}),
       }),
-    }), { attempts: 3 });
+    }));
     return { receipt: done.receipt };
   }
 

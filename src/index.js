@@ -563,7 +563,11 @@ export class FileRequest {
     return false;
   }
 
-  async scheduleNextAlarm() {
+  async scheduleNextAlarm({ fromAlarm = false } = {}) {
+    await this.state.blockConcurrencyWhile(() => this.updateAlarm(fromAlarm));
+  }
+
+  async updateAlarm(fromAlarm) {
     const meta = await this.state.storage.get('meta');
     if (!meta) return;
     const now = Date.now();
@@ -588,17 +592,19 @@ export class FileRequest {
       candidates.push(now + REQ_RETRY_DELAY);
     }
     const maxReceiptExp = Object.values(receipts)
-      .filter((r) => r.deleteState !== 'deleted')
+      .filter((r) => !r.deleted && r.deleteState !== 'deleted')
       .reduce((max, r) => Math.max(max, r.expires), meta.expires);
     const purgeAt = maxReceiptExp + COUNTER_MARGIN;
     if (purgeAt > now) candidates.push(purgeAt);
 
     if (!candidates.length) {
+      await this.state.storage.deleteAll();
       await this.state.storage.deleteAlarm?.();
       return;
     }
-    const next = Math.min(...candidates.filter((t) => Number.isFinite(t)));
-    if (Number.isFinite(next)) await this.state.storage.setAlarm(Math.max(next, now + 5000));
+    const next = Math.max(Math.min(...candidates), now + 5000);
+    const scheduled = fromAlarm ? null : await this.state.storage.getAlarm();
+    if (scheduled === null || next < scheduled) await this.state.storage.setAlarm(next);
   }
 
   async abortMultipartBestEffort(fileId, uploadId) {
@@ -763,7 +769,7 @@ export class FileRequest {
       if (pathname === '/owner') {
         const usage = this.usageOf(sessions, receipts, now);
         const list = Object.values(receipts)
-          .filter((r) => r.deleteState !== 'deleted' && r.expires > now)
+          .filter((r) => !r.deleted && r.deleteState !== 'deleted' && r.expires > now)
           .sort((a, b) => b.created - a.created)
           .map(({ pendingRecord, ...pub }) => pub);
         response = out({
@@ -808,7 +814,7 @@ export class FileRequest {
 
       if (pathname === '/begin-delete') {
         const receipt = receipts[body?.fileId];
-        if (!receipt || receipt.deleteState === 'deleted') {
+        if (!receipt || receipt.deleted || receipt.deleteState === 'deleted') {
           response = out({ error: 'file not found in this request' }, 404);
           return;
         }
@@ -990,12 +996,11 @@ export class FileRequest {
         }
         // Exclusive finalization lock: reject concurrent duplicate finalizers.
         if (session.state === 'finalizing') {
-          if (now < (session.leaseUntil || 0)) {
-            response = out({ error: 'finalization already in progress; retry shortly' }, 409); return;
-          }
           if (body.completionHash && session.completionHash && body.completionHash !== session.completionHash) {
             response = out({ error: 'finalization payload does not match previous attempt' }, 409); return;
           }
+          response = out({ error: 'finalization already in progress; retry shortly' }, 429);
+          return;
         }
         session.state = 'finalizing';
         session.completionHash = body.completionHash || session.completionHash || null;
@@ -1165,7 +1170,7 @@ export class FileRequest {
       }
 
       const maxReceiptExp = Object.values(receipts)
-        .filter((r) => r.deleteState !== 'deleted')
+        .filter((r) => !r.deleted && r.deleteState !== 'deleted')
         .reduce((max, r) => Math.max(max, r.expires), meta.expires);
       if (now >= maxReceiptExp + COUNTER_MARGIN && !this.hasPendingWork(sessions, receipts, cleanup)) {
         await storage.deleteAll();
@@ -1212,7 +1217,7 @@ export class FileRequest {
     }
 
     // Let setAlarm errors propagate so Cloudflare retries the alarm properly.
-    await this.scheduleNextAlarm();
+    await this.scheduleNextAlarm({ fromAlarm: true });
   }
 }
 
@@ -1762,9 +1767,8 @@ async function guestRequestInit(request, env, id) {
       await multipart.abort().catch(() => {});
       await env.META.delete(`u:${fileId}`).catch(() => {});
       await callDO(env, id, '/abort', { secretHash, fileId, sessionHash, uploadId: multipart.uploadId }).catch(() => {});
-    } else {
-      await callDO(env, id, '/release-reserve', { secretHash, fileId, sessionHash }).catch(() => {});
     }
+    await callDO(env, id, '/release-reserve', { secretHash, fileId, sessionHash }).catch(() => {});
     throw err;
   }
 
@@ -1940,11 +1944,7 @@ async function guestRequestAbort(request, env, id) {
   if (!body || !validId(body.id) || !body.uploadId) return fail('bad request');
 
   const aborted = await callDO(env, id, '/abort', { secretHash, sessionHash, fileId: body.id, uploadId: body.uploadId });
-  if (aborted.ok) {
-    await env.BUCKET.resumeMultipartUpload(body.id, body.uploadId).abort().catch(() => {});
-    await env.META.delete(`u:${body.id}`).catch(() => {});
-  }
-  return json({ ok: true });
+  return json(aborted.data, aborted.status);
 }
 
 async function handleApi(request, env, ctx, url) {

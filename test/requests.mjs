@@ -102,6 +102,7 @@ class FakeDOStorage {
   async get(k) { const v = this.map.get(k); return v === undefined ? undefined : structuredClone(v); }
   async put(k, v) { this.map.set(k, structuredClone(v)); }
   async deleteAll() { this.map.clear(); }
+  async getAlarm() { return this.alarmAt; }
   async setAlarm(t) { this.alarmAt = t; }
   async deleteAlarm() { this.alarmAt = null; }
 }
@@ -381,6 +382,69 @@ const tooBig = await call(env, `/api/requests/${req2.id}/init`, {
   body: JSON.stringify({ size: 600 * 1024 * 1024, chunkSize: 8 << 20 }),
 });
 check('oversized file rejected before R2 multipart creation', tooBig.status === 413 && env.BUCKET.next === uploadsBefore);
+
+// A failure writing pending metadata must release the unattached reservation.
+const retryHeaders = { 'x-request-secret': secret, 'content-type': 'application/json' };
+const retryBody = JSON.stringify({
+  size: 200,
+  chunkSize: 8 << 20,
+  initKey: b64urlEncode(randomBytes(16)),
+  session: b64urlEncode(randomBytes(32)),
+});
+const retryInit = () => call(env, `/api/requests/${req2.id}/init`, {
+  method: 'POST',
+  headers: retryHeaders,
+  body: retryBody,
+});
+env.META.put = async (key, ...args) => {
+  if (key.startsWith('u:')) throw new Error('simulated pending metadata failure');
+  return putMetadata(key, ...args);
+};
+const failedInit = await retryInit();
+env.META.put = putMetadata;
+const recoveredInit = await retryInit();
+check('failed pre-attachment KV write releases reservation for init retry', failedInit.status >= 500 && recoveredInit.ok);
+
+const coordinator = env.REQUESTS.get(env.REQUESTS.idFromName(req2.id));
+const storage = coordinator.state.storage;
+const active = await recoveredInit.json();
+const doCall = (path, body) => coordinator.fetch(new Request(`https://request${path}`, {
+  method: 'POST',
+  body: JSON.stringify(body),
+}));
+const completion = {
+  fileId: active.id, uploadId: active.uploadId, secretHash,
+  sessionHash: sha256hex(active.session), completionHash: 'test-completion',
+};
+const claim = await doCall('/begin-finalize', completion);
+const duplicate = await doCall('/begin-finalize', completion);
+const conflicting = await doCall('/begin-finalize', { ...completion, completionHash: 'other-completion' });
+check('overlapping completion retries a matching payload and rejects a conflict', claim.ok && duplicate.status === 429 && conflicting.status === 409);
+
+const sessions = await storage.get('sessions');
+delete sessions[active.id].leaseUntil;
+await storage.put('sessions', sessions);
+const legacyClaim = await doCall('/begin-finalize', completion);
+check('legacy finalization still holds its expected lease', legacyClaim.status === 429);
+const legacyReceipt = { fileId: 'legacyDeletedFile', deleted: true, size: 10, expires: Date.now() + 60000 };
+await storage.put('receipts', { [legacyReceipt.fileId]: legacyReceipt });
+const legacyInbox = await (await doCall('/owner', {})).json();
+check('legacy deleted receipts remain hidden', legacyInbox.receipts.length === 0);
+
+await storage.put('cleanup', [{ kind: 'object', fileId: 'orphanedFile' }]);
+await storage.deleteAlarm();
+const originalNow = Date.now;
+let now = originalNow();
+Date.now = () => now;
+try {
+  await doCall('/info', { secretHash });
+  const firstAlarm = await storage.getAlarm();
+  now += 20000;
+  await doCall('/info', { secretHash });
+  check('traffic preserves an earlier pending cleanup alarm', firstAlarm !== null && await storage.getAlarm() === firstAlarm);
+} finally {
+  Date.now = originalNow;
+}
 
 globalThis.fetch = origFetch;
 assert.equal(failed, 0, `${failed} request check(s) failed`);
